@@ -174,7 +174,10 @@ deals.py caption-gate --items caps.json      # 达人视频文案达标判定
 
 - 种子按城、按周重写（`seeds/deals_seed_<slug>_YYYY-MM-DD.json`，`init` 取该城最新一个），否则“新增”会一直重复出现。
 - 这个技能和同仓 MCP 版（项目根的 `server.py`／`store.py`）共用同一套 `store.py` 逻辑与表结构，改字段或判定规则时两边同步；MCP 侧同样按城市选库（`data/deals-<slug>.db`），工具参数可传 `city`。
-- 代码只改仓（`E:\Github\本地薅羊毛MCP` 或云端仓副本），改完 `git push`，再跑 `tools/sync-to-deploy`（Windows `.ps1`／Linux `.sh`）覆盖运行目录；库和 `reports/` 不进仓、不参与同步。
+- 代码只改仓（`E:\Github\本地薅羊毛MCP` 或云端仓副本），改完 `git push` 让两端跟上，两端落地方式不同：
+  - **云主机**：`/runtime/user_skills/deals-wool` 已是指向云端仓 `skill/deals-wool` 的软链，`git pull --ff-only` 完即生效，**不用再拷文件**；库、种子、`reports/` 实际都在仓目录里（被 gitignore，不会进远端）。
+  - **电脑端**：运行目录 `E:\Project\本地薅羊毛MCP` 是实体副本，仍需跑 `tools/sync-to-deploy.ps1` 覆盖。
+  - 库和 `reports/` 不进仓、不参与同步；云主机上别对仓目录跑 `git clean -xfd`（会删掉本地的库和种子）。
 - **提交只从电脑端做**：`commit` + `push` 一律在本机仓执行（云端没有推送凭据），云主机只 `git pull --ff-only` 跟随。云端工作区有本地改动就先 `git checkout --` 丢掉再 pull，别在云端提交。
 - **两端数据同步（不入仓、不入远端）**：以云端为准。云端 `deals.py export --city 银川 --out dump.json` → 传到本机 → 本机 `deals.py import --city 银川 --from dump.json --mode replace`（先自动备份成 `.bak-时间戳`）。跑到 `status` 显示两端 items/active 数字一致再算完；要反向补也可以用同一对命令，别手改 db。
 
