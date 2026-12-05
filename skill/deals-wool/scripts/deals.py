@@ -77,7 +77,7 @@ def fmt_row(r: dict) -> str:
         price += f"（{pnote}）"
     disc = f" {r['discount']}" if r["discount"] else ""
     tag = {"new": "新增", "changed": "变动", "changed_up": "涨价",
-           "unchanged": "既定", "cold": "基线"}.get(r["rank_label"], "")
+           "unchanged": "既定", "cold": "基线"}.get(r.get("rank_label", ""), "")
     extra = "".join(f"〔{x}〕" for x in (store.presence_note(r), store.expiry_note(r)) if x)
     return f"[{tag}] {r['poi_name']}{extra}｜{r['product']}｜{price}{disc}｜{r['address']}"
 
@@ -432,6 +432,8 @@ def main() -> None:
             rec.setdefault("city", city)
             ok.append(rec)
         rows = store.add_items(conn, ok, rank=0, ref_day=ref) if ok else []
+        for r in rows:
+            r["rank_label"] = "new"
         for r in rows:
             print(fmt_row(r))
             if r["status"] != "active":
