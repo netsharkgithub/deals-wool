@@ -2,6 +2,19 @@
 
 本地 Windows 版布局。与云主机上同一套代码，改为在本机跑：数据、脚本、库都落在 `E:\Project\本地薅羊毛MCP`。
 
+## 两个位置
+
+- 源码仓：`E:\Github\本地薅羊毛MCP`（git，远端 `https://github.com/netsharkgithub/deals-wool`，main）
+- 运行目录：`E:\Project\本地薅羊毛MCP`（MCP 配置与定时任务指向这里，存 `data\*.db` 与 `reports\`，不进仓）
+
+改代码在仓里改，改完 `git push`，再跑一次同步（只覆盖仓内已跟踪文件，库和长图不动）：
+
+```powershell
+& 'E:\Github\本地薅羊毛MCP\tools\sync-to-deploy.ps1'
+```
+
+仓里 `.gitattributes` 是 `* -text`（不做 CRLF 转换），所以仓内文件与运行目录逐字节一致，改动不会被换行符差异污染。
+
 ## 目录
 
 ```
