@@ -376,8 +376,12 @@ def main() -> None:
             merged = None
             if r["level"] == 3 and r.get("formal") and p and p.get("formal"):
                 merged = p
-            slug_i = own if (store.CARVE_DISTRICT or not merged) else (
-                merged.get("db_slug") or merged.get("slug") or merged["adcode"])
+            if len(hits) == 1:
+                # 唯一命中：走 city_slug，尊重 CITY_SLUGS（献县→xianxian、灵武→lingwu）与 --carve
+                slug_i = store.city_slug(r["name"])
+            else:
+                slug_i = own if (store.CARVE_DISTRICT or not merged) else (
+                    merged.get("db_slug") or merged.get("slug") or merged["adcode"])
             db_i = os.path.join(DATA_DIR, f"deals-{slug_i}.db")
             item = {
                 "name": r["name"],
