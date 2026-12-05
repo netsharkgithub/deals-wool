@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS price_history (
     seen_at TEXT,
     price REAL,
     content_hash TEXT,
+    source TEXT DEFAULT 'ingest',
     PRIMARY KEY (item_id, seen_at)
 );
 CREATE TABLE IF NOT EXISTS presence (
@@ -204,10 +205,14 @@ def _parse_date(v):
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """老库补数据：presence 是后加的表，第一次连上时按 first_seen/last_seen 回填。
+    """老库补数据：price_history 补 source 列，presence 按 first_seen/last_seen 回填。
 
     只回填这两个已知日期，不做"每天都出现过"的猜测——宁可少报天数，不能虚报在榜时长。
     """
+    cols = [r["name"] for r in conn.execute("PRAGMA table_info(price_history)")]
+    if cols and "source" not in cols:
+        conn.execute("ALTER TABLE price_history ADD COLUMN source TEXT DEFAULT 'ingest'")
+        conn.commit()
     try:
         n = conn.execute("SELECT COUNT(*) c FROM presence").fetchone()["c"]
     except sqlite3.Error:
@@ -298,9 +303,9 @@ def _upsert(conn: sqlite3.Connection, item: dict, rank: int, ref_day: date) -> N
     # 时间戳带微秒：同一秒内连跑两次（测试、补抓）也不会把上一行覆盖掉
     if item.get("price") is not None:
         conn.execute(
-            "INSERT OR REPLACE INTO price_history (item_id, seen_at, price, content_hash)"
-            " VALUES (?,?,?,?)",
-            (iid, datetime.now(TZ).isoformat(timespec="microseconds"), item.get("price"), chash),
+            "INSERT OR REPLACE INTO price_history (item_id, seen_at, price, content_hash, source)"
+            " VALUES (?,?,?,?,?)",
+            (iid, datetime.now(TZ).isoformat(timespec="microseconds"), item.get("price"), chash, "ingest"),
         )
     # 每见到一次就落一天的"在榜"痕迹（同一天重复跑只算一天），用来算在榜天数和"新上榜"
     conn.execute("INSERT OR IGNORE INTO presence (item_id, day) VALUES (?,?)",
@@ -449,7 +454,8 @@ def price_stats(conn: sqlite3.Connection, days: int = HISTORY_DAYS) -> dict:
     recs: dict[str, list[tuple[str, float]]] = {}
     for r in conn.execute(
             "SELECT item_id, seen_at, price FROM price_history"
-            " WHERE price IS NOT NULL ORDER BY item_id, seen_at"):
+            " WHERE price IS NOT NULL AND COALESCE(source,'ingest')='ingest'"
+            " ORDER BY item_id, seen_at"):
         recs.setdefault(r["item_id"], []).append((r["seen_at"], r["price"]))
     out = {}
     for iid, rows in recs.items():
