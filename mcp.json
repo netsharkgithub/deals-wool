@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "deals-wool": {
+      "command": "D:\\BuildTools\\Python313\\python.exe",
+      "args": [
+        "E:\\Project\\本地薅羊毛MCP\\server.py",
+        "--city",
+        "银川"
+      ]
+    }
+  }
+}

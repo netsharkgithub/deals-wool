@@ -1,0 +1,19 @@
+# 运行时产物与缓存
+__pycache__/
+*.py[cod]
+*.log
+
+# 长图/分享页产物（含“距你 xxx 米”等定位信息，且体积大）
+reports/
+**/reports/
+
+# 本地库（含历史抓取与相对位置备注，公开仓不放）
+*.db
+*.db-wal
+*.db-shm
+
+# 编辑器与系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

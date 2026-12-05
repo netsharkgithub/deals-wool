@@ -1,0 +1,707 @@
+"""薅羊毛情报库：种子快照、当日增量排序、有效期判定、负面评论过滤。
+
+核心规则
+1) seed：首次抓到的全量条目落库作为基线（is_seed=1）。
+2) ingest：当日条目与种子比对，新增 / 有变动（价格、套餐、条件）排最前，
+   未变动排后面，排序键 (rank, price)。
+3) 有效期：按 valid_from / valid_to / purchase_window_days 判定，
+   过期剔除、未生效进 pending，都不进当日可薅清单。
+4) 负面评论：negative 有内容，或 review_score < 3.0 的条目进 blocked，
+   不推荐、不进分享页；3.0-4.0 保留但标注提醒。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import os
+import re
+import sqlite3
+import uuid
+from urllib.parse import quote
+from datetime import date, datetime, timedelta, timezone
+
+TZ = timezone(timedelta(hours=8))
+DEFAULT_DB = os.environ.get(
+    "DEALS_DB",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "deals.db"),
+)
+
+# ---- 多城市 --------------------------------------------------------
+# 一个城市一套库、一套种子；城市之间不共享基线，否则"新增"判定会被跨城污染。
+CITY_SLUGS = {
+    "银川": "yinchuan", "吴忠": "wuzhong", "中卫": "zhongwei",
+    "固原": "guyuan", "石嘴山": "shizuishan",
+    "沧州": "cangzhou", "献县": "xianxian", "任丘": "renqiu", "泊头": "botou",
+    "天津": "tianjin", "津南区": "jinnan", "灵武": "lingwu",
+}
+DEFAULT_CITY = "银川"
+BAIT_BASE = {"max_price": 3.0, "max_discount": 2.5}  # 引流价全局默认阈值
+BAIT_OVERRIDES = {}                                 # 按 slug 覆盖，如 {"guyuan": {...}}
+
+
+def _city_clean(city) -> str:
+    c = "" if city is None else str(city).strip()
+    for suffix in ("市", "地区"):
+        if len(c) > 1 and c.endswith(suffix):
+            c = c[: -len(suffix)]
+    return c or DEFAULT_CITY
+
+
+def city_slug(city: str) -> str:
+    name = _city_clean(city)
+    if name in CITY_SLUGS:
+        return CITY_SLUGS[name]
+    ascii_slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return ascii_slug or "unknown"
+
+
+def set_city(conn: sqlite3.Connection, city: str) -> str:
+    name = _city_clean(city)
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('city', ?)", (name,))
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('city_slug', ?)", (city_slug(name),))
+    conn.commit()
+    return name
+
+
+def get_city(conn: sqlite3.Connection) -> str:
+    row = conn.execute("SELECT value FROM meta WHERE key='city'").fetchone()
+    return (row["value"] if row else "") or DEFAULT_CITY
+
+
+def city_bait(city: str) -> dict:
+    merged = dict(BAIT_BASE)
+    merged.update(BAIT_OVERRIDES.get(city_slug(city), {}))
+    return merged
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS items (
+    id TEXT PRIMARY KEY,
+    city TEXT,
+    category TEXT,
+    poi_name TEXT,
+    address TEXT,
+    product TEXT,
+    price REAL,
+    origin_price REAL,
+    discount TEXT,
+    saving REAL,
+    conditions TEXT,
+    valid_from TEXT,
+    valid_to TEXT,
+    purchase_window_days INTEGER,
+    note TEXT,
+    negative TEXT,
+    review_score REAL,
+    share_url TEXT,
+    status TEXT,
+    status_reason TEXT,
+    content_hash TEXT,
+    rank INTEGER,
+    first_seen TEXT,
+    last_seen TEXT
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+CREATE TABLE IF NOT EXISTS seeds (
+    id TEXT PRIMARY KEY,
+    seeded_at TEXT,
+    label TEXT,
+    item_count INTEGER
+);
+CREATE TABLE IF NOT EXISTS seed_items (
+    seed_id TEXT,
+    item_id TEXT,
+    content_hash TEXT,
+    price REAL,
+    PRIMARY KEY (seed_id, item_id)
+);
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    ran_at TEXT,
+    seed_id TEXT,
+    new_count INTEGER,
+    changed_count INTEGER,
+    unchanged_count INTEGER,
+    expired_count INTEGER,
+    pending_count INTEGER,
+    blocked_count INTEGER
+);
+"""
+
+RANK_LABELS = {0: "new", 1: "changed", 2: "unchanged"}
+
+
+def now_iso() -> str:
+    return datetime.now(TZ).replace(microsecond=0).isoformat()
+
+
+def today() -> date:
+    return datetime.now(TZ).date()
+
+
+def connect(db_path: str = DEFAULT_DB) -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def _s(v) -> str:
+    return "" if v is None else str(v).strip()
+
+
+def item_id_of(item: dict) -> str:
+    if item.get("id"):
+        return _s(item["id"])
+    raw = "|".join([_s(item.get("poi_name")), _s(item.get("product"))])
+    return "h:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def content_hash_of(item: dict) -> str:
+    payload = {
+        "product": _s(item.get("product")),
+        "price": item.get("price"),
+        "discount": _s(item.get("discount")),
+        "saving": item.get("saving"),
+        "conditions": _s(item.get("conditions")),
+        "valid_from": _s(item.get("valid_from")),
+        "valid_to": _s(item.get("valid_to")),
+        "negative": _s(item.get("negative")),
+    }
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _parse_date(v):
+    if not v:
+        return None
+    s = _s(v)
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", s)
+    if m:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    m = re.match(r"(\d{1,2})\.(\d{1,2})", s)
+    if m:
+        return date(date.today().year, int(m.group(1)), int(m.group(2)))
+    return None
+
+
+def evaluate_validity(item: dict, ref_day: date) -> tuple[str, str]:
+    vf = _parse_date(item.get("valid_from"))
+    vt = _parse_date(item.get("valid_to"))
+    win = item.get("purchase_window_days")
+    if vf and ref_day < vf:
+        return "pending", f"valid_from {vf.isoformat()} 尚未生效"
+    if vt and ref_day > vt:
+        return "expired", f"valid_to {vt.isoformat()} 已过期"
+    if win:
+        base = _parse_date(item.get("last_seen")) or _parse_date(item.get("captured_at"))
+        if base and ref_day > base + timedelta(days=int(win)):
+            return "expired", f"购买后 {win} 天有效期已过（基准 {base.isoformat()}）"
+    if not (vf or vt or win):
+        return "active", "页面未标明截止日期，按在售状态保留，核销前需确认"
+    return "active", "在有效期内"
+
+
+def negative_reason(item: dict) -> str:
+    """有明确负面反馈就返回原因，否则空串。"""
+    neg = _s(item.get("negative"))
+    if neg:
+        return neg
+    score = item.get("review_score")
+    if score is not None:
+        try:
+            if float(score) < 3.0:
+                return f"评分 {float(score):g} 分，低于 3.0"
+        except (TypeError, ValueError):
+            pass
+    return ""
+
+
+def _upsert(conn: sqlite3.Connection, item: dict, rank: int, ref_day: date) -> None:
+    iid = item_id_of(item)
+    status, reason = evaluate_validity(item, ref_day)
+    if status == "active":
+        neg = negative_reason(item)
+        if neg:
+            status, reason = "blocked", f"负面反馈：{neg}"
+    chash = content_hash_of(item)
+    ts = now_iso()
+    conn.execute(
+        """INSERT INTO items (id, city, category, poi_name, address, product, price,
+             origin_price, discount, saving, conditions, valid_from, valid_to,
+             purchase_window_days, note, negative, review_score, share_url,
+             status, status_reason, content_hash, rank, first_seen, last_seen)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(id) DO UPDATE SET
+             price=excluded.price, origin_price=excluded.origin_price,
+             discount=excluded.discount, saving=excluded.saving,
+             product=excluded.product, conditions=excluded.conditions,
+             valid_from=excluded.valid_from, valid_to=excluded.valid_to,
+             purchase_window_days=excluded.purchase_window_days,
+             note=excluded.note, negative=excluded.negative,
+             review_score=excluded.review_score, share_url=excluded.share_url,
+             status=excluded.status, status_reason=excluded.status_reason,
+             content_hash=excluded.content_hash, rank=excluded.rank,
+             last_seen=excluded.last_seen""",
+        (
+            iid, _s(item.get("city")) or get_city(conn), _s(item.get("category")),
+            _s(item.get("poi_name")), _s(item.get("address")), _s(item.get("product")),
+            item.get("price"), item.get("origin_price"), _s(item.get("discount")),
+            item.get("saving"), _s(item.get("conditions")),
+            _s(item.get("valid_from")), _s(item.get("valid_to")),
+            item.get("purchase_window_days"), _s(item.get("note")),
+            _s(item.get("negative")), item.get("review_score"), _s(item.get("share_url")),
+            status, reason, chash, rank, ts, ts,
+        ),
+    )
+
+
+def seed(conn: sqlite3.Connection, items: list[dict], label: str = "") -> dict:
+    seed_id = "seed-" + datetime.now(TZ).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    seeded_at = now_iso()
+    for it in items:
+        _upsert(conn, it, rank=2, ref_day=today())
+    set_city(conn, _s(items[0].get("city")) or get_city(conn))
+    conn.execute(
+        "INSERT INTO seeds (id, seeded_at, label, item_count) VALUES (?,?,?,?)",
+        (seed_id, seeded_at, label or "baseline", len(items)),
+    )
+    for it in items:
+        iid = item_id_of(it)
+        row = conn.execute("SELECT content_hash, price FROM items WHERE id=?", (iid,)).fetchone()
+        conn.execute(
+            "INSERT OR REPLACE INTO seed_items (seed_id, item_id, content_hash, price) VALUES (?,?,?,?)",
+            (seed_id, iid, row["content_hash"], row["price"]),
+        )
+    conn.commit()
+    return {"seed_id": seed_id, "item_count": len(items), "seeded_at": seeded_at}
+
+
+def _latest_seed(conn: sqlite3.Connection):
+    return conn.execute("SELECT * FROM seeds ORDER BY seeded_at DESC LIMIT 1").fetchone()
+
+
+def ingest(conn: sqlite3.Connection, items: list[dict], ref_day: date | None = None) -> dict:
+    ref_day = ref_day or today()
+    seed_row = _latest_seed(conn)
+    cold_start = seed_row is None  # 新城市首跑：全部记为基线，不标"新增"
+    seed_id = seed_row["id"] if seed_row else ""
+    seed_map = {}
+    if seed_id:
+        for r in conn.execute("SELECT * FROM seed_items WHERE seed_id=?", (seed_id,)):
+            seed_map[r["item_id"]] = dict(r)
+
+    new, changed, unchanged, pending, removed, blocked = [], [], [], [], [], []
+    baseline_n = 0
+    for it in items:
+        iid = item_id_of(it)
+        old = seed_map.get(iid)
+        chash = content_hash_of(it)
+        if old is None:
+            if cold_start:
+                rank, label, delta = 2, "cold", "首次采集，记为基线"
+                baseline_n += 1
+            else:
+                rank, label, delta = 0, "new", "种子中没有，本次新出现"
+        elif old["content_hash"] != chash:
+            rank, label = 1, "changed"
+            bits = []
+            if old["price"] is not None and it.get("price") is not None and old["price"] != it.get("price"):
+                bits.append(f"价格 {old['price']} → {it.get('price')}")
+            if not bits:
+                bits.append("套餐/条件/评价有更新")
+            delta = "；".join(bits)
+            if it.get("price") is not None and old["price"] is not None and it["price"] > old["price"]:
+                label = "changed_up"
+        else:
+            rank, label, delta = 2, "unchanged", "与种子一致"
+
+        _upsert(conn, it, rank=rank, ref_day=ref_day)
+        row = dict(conn.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone())
+        row.update({"rank_label": label, "delta": delta})
+        if row["status"] == "expired":
+            removed.append(row)
+        elif row["status"] == "pending":
+            pending.append(row)
+        elif row["status"] == "blocked":
+            blocked.append(row)
+        elif rank == 0:
+            new.append(row)
+        elif rank == 1:
+            changed.append(row)
+        else:
+            unchanged.append(row)
+
+    key = lambda r: (r["rank"], r["price"] if r["price"] is not None else 1e9)
+    new.sort(key=key); changed.sort(key=key); unchanged.sort(key=key)
+
+    run_id = "run-" + datetime.now(TZ).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    conn.execute(
+        """INSERT INTO runs (run_id, ran_at, seed_id, new_count, changed_count, unchanged_count,
+             expired_count, pending_count, blocked_count) VALUES (?,?,?,?,?,?,?,?,?)""",
+        (run_id, now_iso(), seed_id, len(new), len(changed), len(unchanged), len(removed), len(pending), len(blocked)),
+    )
+    conn.commit()
+    return {
+        "run_id": run_id,
+        "seed_id": seed_id,
+        "stats": {
+            "new": len(new), "changed": len(changed), "unchanged": len(unchanged),
+            "expired_removed": len(removed), "pending_not_started": len(pending),
+            "blocked_negative": len(blocked), "baseline": baseline_n,
+        },
+        "items": new + changed + unchanged,
+        "pending": pending,
+        "removed": removed,
+        "blocked": blocked,
+    }
+
+
+def validate_all(conn: sqlite3.Connection, ref_day: date | None = None) -> dict:
+    ref_day = ref_day or today()
+    out = {"expired": [], "pending": [], "blocked": [], "active": 0}
+    for r in conn.execute("SELECT * FROM items"):
+        item = dict(r)
+        status, reason = evaluate_validity(item, ref_day)
+        if status == "active":
+            neg = negative_reason(item)
+            if neg:
+                status, reason = "blocked", f"负面反馈：{neg}"
+        conn.execute("UPDATE items SET status=?, status_reason=?, last_seen=? WHERE id=?",
+                     (status, reason, now_iso(), item["id"]))
+        if status == "expired":
+            out["expired"].append({"id": item["id"], "poi_name": item["poi_name"], "reason": reason})
+        elif status == "pending":
+            out["pending"].append({"id": item["id"], "poi_name": item["poi_name"], "reason": reason})
+        elif status == "blocked":
+            out["blocked"].append({"id": item["id"], "poi_name": item["poi_name"], "reason": reason})
+        else:
+            out["active"] += 1
+    conn.commit()
+    return out
+
+
+def list_active(conn: sqlite3.Connection, limit: int = 50, include_pending: bool = False) -> dict:
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM items WHERE status='active' ORDER BY rank ASC, price ASC LIMIT ?", (limit,))]
+    for r in rows:
+        r.setdefault("rank_label", RANK_LABELS.get(r.get("rank"), ""))
+    out = {"count": len(rows), "items": rows}
+    if include_pending:
+        out["pending"] = [dict(r) for r in conn.execute(
+            "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
+        out["blocked"] = [dict(r) for r in conn.execute(
+            "SELECT * FROM items WHERE status='blocked' ORDER BY price ASC")]
+    return out
+
+
+def is_bait(row: dict, city: str = "") -> bool:
+    """到手价 <= max_price 或折扣 <= max_discount 折，按开业引流价处理（阈值可按城市覆盖）。"""
+    th = city_bait(city or _city_clean(row.get("city")))
+    price = row.get("price")
+    if price is not None and price <= th["max_price"]:
+        return True
+    m = re.match(r"([\d.]+)\s*折", _s(row.get("discount")))
+    if m:
+        try:
+            return float(m.group(1)) <= th["max_discount"]
+        except ValueError:
+            return False
+    return False
+
+
+def report_markdown(conn: sqlite3.Connection) -> str:
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM items WHERE status='active' ORDER BY rank ASC, price ASC")]
+    pend = [dict(r) for r in conn.execute(
+        "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
+    blk = [dict(r) for r in conn.execute(
+        "SELECT * FROM items WHERE status='blocked' ORDER BY price ASC")]
+    lines = [f"# {get_city(conn)}薅羊毛日报（{today().isoformat()}）", "",
+             f"有效 {len(rows)} 条｜未生效 {len(pend)} 条｜因负面反馈剔除 {len(blk)} 条", ""]
+    for title, rank in [("今日新增", 0), ("有变动（价格/套餐）", 1), ("与种子一致", 2)]:
+        group = [r for r in rows if r["rank"] == rank]
+        if not group:
+            continue
+        lines += [f"## {title}（{len(group)} 条）", ""]
+        for r in group:
+            price = f"{r['price']:g} 元" if r["price"] is not None else "—"
+            extra = f"，{r['discount']}" if r["discount"] else ""
+            bait = "【引流价】" if is_bait(r, get_city(conn)) else ""
+            lines.append(f"- {bait}**{r['poi_name']}**｜{r['product']}｜{price}{extra}｜{r['address']}")
+            if r["status_reason"]:
+                lines.append(f"  - 有效期：{r['status_reason']}")
+            if r["negative"]:
+                lines.append(f"  - 提醒：{r['negative']}")
+            share = r["share_url"] or ("https://www.douyin.com/search/" + quote(r["poi_name"]))
+            lines.append(f"  - 链接：{share}")
+        lines.append("")
+    if pend:
+        lines += [f"## 未生效（{len(pend)} 条，不计入今日清单）", ""]
+        for r in pend:
+            lines.append(f"- {r['poi_name']}｜{r['product']}｜{r['valid_from']} 起可用")
+        lines.append("")
+    if blk:
+        lines += [f"## 因负面反馈剔除（{len(blk)} 条）", ""]
+        for r in blk:
+            lines.append(f"- {r['poi_name']}｜{r['product']}｜{r['status_reason']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+SHARE_CSS = """
+@font-face{font-family:"Noto Sans SC";font-style:normal;font-weight:400;font-display:swap;
+src:url("https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-sc@5.0.0/files/noto-sans-sc-chinese-simplified-400-normal.woff2") format("woff2")}
+:root{--bg:#0f1115;--card:#171a21;--line:#262b36;--fg:#e8ecf3;--dim:#8b94a7;--accent:#58c26a;--hot:#ffb64d;--bar:rgba(15,17,21,.93);--hotline:rgba(255,182,77,.45);--hotbg1:rgba(255,182,77,.08);--hotbg2:rgba(23,26,33,.9);--warn:#e0a83c;--hint:#e0a83c}
+@media (prefers-color-scheme: light){:root:not([data-theme]){--bg:#f5f6f8;--card:#ffffff;--line:#e3e7ee;--fg:#1b1f27;--dim:#6b7484;--accent:#127a3d;--hot:#a35f00;--bar:rgba(245,246,248,.94);--hotline:rgba(163,95,0,.38);--hotbg1:rgba(255,196,80,.18);--hotbg2:rgba(255,255,255,.96);--warn:#8f5c00;--hint:#8f5c00}}
+html[data-theme="light"]{--bg:#f5f6f8;--card:#ffffff;--line:#e3e7ee;--fg:#1b1f27;--dim:#6b7484;--accent:#127a3d;--hot:#a35f00;--bar:rgba(245,246,248,.94);--hotline:rgba(163,95,0,.38);--hotbg1:rgba(255,196,80,.18);--hotbg2:rgba(255,255,255,.96);--warn:#8f5c00;--hint:#8f5c00}
+html[data-theme="dark"]{--bg:#0f1115;--card:#171a21;--line:#262b36;--fg:#e8ecf3;--dim:#8b94a7;--accent:#58c26a;--hot:#ffb64d;--bar:rgba(15,17,21,.93);--hotline:rgba(255,182,77,.45);--hotbg1:rgba(255,182,77,.08);--hotbg2:rgba(23,26,33,.9);--warn:#e0a83c;--hint:#e0a83c}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
+font:15px/1.6 "Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:760px;margin:0 auto;padding:28px 18px 60px}
+h1{font-size:22px;margin:0 0 6px}p.sub{color:var(--dim);margin:0 0 22px;font-size:13px}
+h2{font-size:15px;margin:26px 0 10px;color:var(--accent);letter-spacing:.5px}
+.deal{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 15px;margin:0 0 10px}
+.row{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
+.name{font-weight:600;font-size:15px}.price{font-weight:700;color:var(--accent);white-space:nowrap}
+.meta{color:var(--dim);font-size:12.5px;margin-top:4px}
+.tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--line);color:var(--dim);margin-left:6px}
+.warn{color:var(--warn);font-size:12px;margin-top:6px}
+.foot{color:var(--dim);font-size:12px;margin-top:30px;border-top:1px solid var(--line);padding-top:14px}
+.topbar{position:sticky;top:0;z-index:9;display:flex;justify-content:flex-end;gap:8px;margin:-28px -18px 16px;padding:10px 18px;background:var(--bar);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.topbar button{appearance:none;cursor:pointer;font:13px/1 inherit;padding:7px 15px;border-radius:999px;border:1px solid var(--accent);background:transparent;color:var(--accent)}
+.topbar button:active{background:rgba(88,194,106,.16)}
+.topbar button.ok{border-color:var(--dim);color:var(--dim)}
+h2.hot{color:var(--hot)}
+.hint{color:var(--hint);font-size:12.5px;margin:-4px 0 12px}
+.deal.hot{border-color:var(--hotline);background:linear-gradient(180deg,var(--hotbg1),var(--hotbg2))}
+.deal.hot .price{color:var(--hot)}
+"""
+
+SHOT_JS = """<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
+<script>
+var SHOT_IMG=null,SHOT_URL=null,SHOT_COPIED=null,SHOT_WHY='';
+document.addEventListener('DOMContentLoaded',function(){try{preBlob();}catch(e){}var sb=document.getElementById('sharebtn');if(sb&&!navigator.share){sb.style.display='none';}});
+function done2(t){var b=document.getElementById('shotbtn');if(!b)return;b.textContent=t;b.className='';setTimeout(function(){b.textContent='存长图';},1800);}
+function shotFallback(){var s=document.createElement('script');s.src='https://unpkg.com/html2canvas@1.4.1/dist/html2canvas.min.js';s.onload=function(){saveImage();};s.onerror=function(){done2('加载失败');};document.head.appendChild(s);}
+var SHOT_BLOB=null,SHOT_PRE=null;
+function pngUrl(){return window.SHOT_PNG||'';}
+function preBlob(){
+  if(!pngUrl())return Promise.resolve(null);
+  if(SHOT_BLOB)return Promise.resolve(SHOT_BLOB);
+  if(!SHOT_PRE){
+    SHOT_PRE=fetch(pngUrl()).then(function(r){return r.blob();}).then(function(b){SHOT_BLOB=b;return b;}).catch(function(){return null;});
+  }
+  return SHOT_PRE;
+}
+function shareImage(){
+  var b=document.getElementById('sharebtn');
+  function done(t){if(!b)return;b.textContent=t;b.className='';setTimeout(function(){b.textContent='发微信';},1800);}
+  if(!pngUrl()){done('未配长图');return;}
+  preBlob().then(function(bl){
+    if(!bl){done('读取失败');return;}
+    if(window.File&&navigator.share){
+      try{
+        var f=new File([bl],(document.title||'dailly')+'.png',{type:'image/png'});
+        var can=(!navigator.canShare)||navigator.canShare({files:[f]});
+        if(can){
+          navigator.share({files:[f],title:document.title||'今日羊毛'}).then(function(){done('已发出');},function(e){done(e&&e.name==='AbortError'?'已取消':'分享失败');});
+          return;
+        }
+      }catch(e){}
+    }
+    try{
+      if(window.ClipboardItem&&navigator.clipboard&&navigator.clipboard.write){
+        navigator.clipboard.write([new ClipboardItem({'image/png':bl})]).then(function(){done('已复制');},function(e){done((e&&e.name==='NotAllowedError')?'网页无剪贴板权限':'此机不支持');});
+      }else done('此机不支持');
+    }catch(e){done('此机不支持');}
+  });
+}
+function bgcOf(){var c=(getComputedStyle(document.body)||{}).backgroundColor||'';return (!c||c==='rgba(0, 0, 0, 0)'||c==='transparent')?'#12141a':c;}
+function shotTip(){
+  var t=document.getElementById('shottip');if(!t)return;
+  if(SHOT_COPIED===true){t.innerHTML='<b>长图已复制到剪贴板</b><br>切到微信 / QQ 等软件，在输入框长按点「粘贴」再发送';t.style.color='#7ee787';}
+  else if(SHOT_COPIED===false){t.innerHTML=(window.SHOT_WHY||'这台手机不支持复制图片')+'<br>图已经显示在下面，要发出去请用聊天里那张';t.style.color='#f3b7b7';}
+  else if(SHOT_COPIED==='?'){t.innerHTML='没收到系统的复制确认<br>点下面「复制长图」重试，或直接用聊天里发的那张';t.style.color='#f3c9a0';}
+  else{t.textContent='正在复制到剪贴板…';t.style.color='#f2f2f2';}
+}
+function shotCopy(){
+  if(!SHOT_IMG&&pngUrl()){
+    try{
+      if(window.ClipboardItem&&navigator.clipboard&&navigator.clipboard.write){
+        navigator.clipboard.write([new ClipboardItem({'image/png':preBlob()})]).then(function(){SHOT_COPIED=true;shotTip();},function(){SHOT_COPIED=false;shotTip();});
+      }else{SHOT_COPIED=false;shotTip();}
+    }catch(e){SHOT_COPIED=false;shotTip();}
+    return;
+  }
+  if(!SHOT_IMG){return;}
+  try{
+    if(window.ClipboardItem&&navigator.clipboard&&navigator.clipboard.write){
+      navigator.clipboard.write([new ClipboardItem({'image/png':SHOT_IMG})]).then(function(){SHOT_COPIED=true;shotTip();},function(e){SHOT_COPIED=false;SHOT_WHY=(e&&e.name==='NotAllowedError')?'这台机禁止网页用剪贴板，请用聊天里的长图':'复制被系统拒绝';shotTip();});
+    }else{SHOT_COPIED=false;shotTip();}
+  }catch(e){SHOT_COPIED=false;shotTip();}
+}
+function saveImage(){
+  var b=document.getElementById('shotbtn'),bar=document.querySelector('.topbar');
+  if(pngUrl()){
+    SHOT_COPIED=null;
+    shotOverlay(pngUrl());
+    return;
+  }
+  if(!window.html2canvas){b.textContent='出图中…';shotFallback();return;}
+  var old=bar?bar.style.display:'';
+  b.textContent='出图中…';b.className='ok';
+  if(bar)bar.style.display='none';
+  SHOT_COPIED=null;
+  var p=html2canvas(document.querySelector('.wrap'),{scale:1.5,backgroundColor:bgcOf(),useCORS:true,logging:false,windowWidth:760,width:760,scrollX:0,scrollY:-window.scrollY}).then(function(c){
+    if(bar)bar.style.display=old;
+    return new Promise(function(res,rej){c.toBlob(function(bl){bl?res(bl):rej(new Error('blob'));},'image/png');});
+  });
+  var ok=false;
+  try{
+    if(window.ClipboardItem&&navigator.clipboard&&navigator.clipboard.write){
+      navigator.clipboard.write([new ClipboardItem({'image/png':p})]).then(function(){SHOT_COPIED=true;shotTip();},function(){SHOT_COPIED=false;shotTip();});
+      ok=true;
+    }
+  }catch(e){ok=false;}
+  if(!ok){SHOT_COPIED=false;}
+  setTimeout(function(){if(SHOT_COPIED===null){SHOT_COPIED='?';shotTip();}},6000);
+  p.then(function(bl){
+    SHOT_IMG=bl;if(SHOT_URL){URL.revokeObjectURL(SHOT_URL);}
+    SHOT_URL=URL.createObjectURL(bl);shotOverlay(SHOT_URL);shotTip();
+  }).catch(function(e){if(bar)bar.style.display=old;done2('出图失败');});
+}
+function shotOverlay(url){
+  var o=document.createElement('div');
+  o.id='shotmask';
+  o.style.cssText='position:fixed;top:0;left:0;right:0;bottom:0;z-index:9999;background:rgba(0,0,0,.9);overflow:auto;padding:44px 10px 40px;text-align:center;-webkit-overflow-scrolling:touch';
+  var x=document.createElement('button');
+  x.textContent='×';
+  x.style.cssText='position:fixed;top:8px;right:10px;width:40px;height:40px;border-radius:20px;border:0;background:#fff;color:#111;font-size:22px;line-height:1;z-index:10000';
+  x.onclick=function(){if(o.parentNode)o.parentNode.removeChild(o);};
+  var tip=document.createElement('div');
+  tip.id='shottip';
+  tip.style.cssText='color:#f2f2f2;font:13px/1.9 -apple-system,BlinkMacSystemFont,sans-serif;margin:0 6px 12px';
+  tip.textContent='只能预览；这台手机的网页存不了图，要发出去请用聊天里那张';
+  var bar=null;
+  var img=document.createElement('img');
+  img.id='shotimg';img.src=url;
+  img.style.cssText='width:100%;max-width:760px;display:block;margin:0 auto;border-radius:8px;background:#fff';
+  o.appendChild(x);o.appendChild(tip);o.appendChild(img);
+  document.body.appendChild(o);o.scrollTop=0;
+  var sb=document.getElementById('shotbtn');if(sb){sb.textContent='存长图';sb.className='';}
+}
+</script>"""
+
+THEME_JS = """<script>
+(function(){try{var t=localStorage.getItem('deals-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;}catch(e){}
+function cur(){var t2=document.documentElement.dataset.theme;
+ if(!t2){t2=(window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark';}return t2;}
+function label(){var b=document.getElementById('thbtn');if(b)b.textContent=cur()==='light'?'深色':'浅色';}
+window.dealsToggleTheme=function(){var next=cur()==='light'?'dark':'light';
+ document.documentElement.dataset.theme=next;try{localStorage.setItem('deals-theme',next);}catch(e){}label();};
+document.addEventListener('DOMContentLoaded',label);
+try{matchMedia('(prefers-color-scheme: light)').addEventListener('change',label);}catch(e){}
+})();
+</script>"""
+
+COPY_JS = """<script>
+function copyAll(){
+  var t=document.getElementById('copytext').textContent, b=document.getElementById('cpbtn');
+  function ok(){b.textContent='已复制';b.className='ok';setTimeout(function(){b.textContent='复制全部';b.className='';},1600);}
+  function fb(){var a=document.createElement('textarea');a.value=t;a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();try{document.execCommand('copy');ok();}catch(e){b.textContent='复制失败';}document.body.removeChild(a);}
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(ok,fb);}else{fb();}
+}
+</script>"""
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9]+", "-", text.encode("ascii", "ignore").decode())[:24].strip("-") or "deal"
+
+
+def share_html(conn: sqlite3.Connection, png_url: str = "", note: str = "") -> str:
+    city = get_city(conn)
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM items WHERE status='active' ORDER BY rank ASC, price ASC")]
+    pend = [dict(r) for r in conn.execute(
+        "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
+    blk = [dict(r) for r in conn.execute("SELECT * FROM items WHERE status='blocked' ORDER BY price ASC")]
+    bait = sorted([r for r in rows if is_bait(r, city)],
+                  key=lambda r: (r["price"] if r["price"] is not None else 1e9))
+    rest = [r for r in rows if not is_bait(r, city)]
+    groups = {0: "今日新增", 1: "价格/套餐有变动", 2: "持续在售"}
+    sub_note = note or (f"有效 {len(rows)} 条（含引流价 {len(bait)} 条）"
+                        f"· 未生效 {len(pend)} 条 · 负面剔除 {len(blk)} 条")
+    parts = [
+        "<!doctype html><html lang=\"zh-CN\" data-canvas-width=\"760\" data-canvas-height=\"1580\"><head><meta charset=\"utf-8\">",
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+        f"<title>{city}薅羊毛日报 {today().isoformat()}</title><style>{SHARE_CSS}</style>{THEME_JS}</head><body><div class=\"wrap\">",
+        "<div class=\"topbar\"><button id=\"thbtn\" type=\"button\" onclick=\"dealsToggleTheme()\">浅色</button></div>",
+        f"<h1>{city}今日羊毛｜{today().isoformat()}</h1>",
+        f"<p class=\"sub\">{html.escape(sub_note)}　价格为团购页到手价，结算页实付为准</p>",
+    ]
+    copy_lines: list[str] = [f"{city}今日羊毛 {today().isoformat()}（共 {len(rows)} 条有效）", ""]
+
+    def emit(r: dict, cls: str = "deal") -> None:
+        price = f"{r['price']:g} 元" if r["price"] is not None else "—"
+        disc = f"<span class=\"tag\">{html.escape(r['discount'])}</span>" if r["discount"] else ""
+        if is_bait(r, city):
+            disc += "<span class=\"tag\">引流价</span>"
+        neg = f"<div class=\"warn\">提醒：{html.escape(r['negative'])}</div>" if r["negative"] else ""
+        share = r["share_url"] or ("https://www.douyin.com/search/" + quote(r["poi_name"]))
+        kind = "团购页" if r["share_url"] else "抖音搜索"
+        link = f"<div class=\"meta\"><a href=\"{html.escape(share)}\" style=\"color:var(--dim)\">{kind} · {html.escape(r['poi_name'])}</a></div>"
+        parts.append(
+            f"<div class=\"{cls}\" id=\"deal-{html.escape(_slug(r['poi_name']))}\">"
+            f"<div class=\"row\"><span class=\"name\">{html.escape(r['poi_name'])}{disc}</span>"
+            f"<span class=\"price\">{price}</span></div>"
+            f"<div class=\"meta\">{html.escape(r['product'])} · {html.escape(r['address'] or '')}</div>"
+            f"<div class=\"meta\">{html.escape(r['conditions'] or '')}</div>{neg}{link}</div>"
+        )
+        copy_lines.append(f"{r['poi_name']}｜{r['product']}｜{price}{(' ' + r['discount']) if r['discount'] else ''}｜{r['address'] or ''}")
+        if r["negative"]:
+            copy_lines.append(f"　提醒：{r['negative']}")
+        copy_lines.append("")
+
+    if bait:
+        parts.append(f"<h2 class=\"hot\">引流价 · 力度最大先看这里（{len(bait)}）</h2>")
+        parts.append("<p class=\"hint\">1 元档、折到 2.5 折以内的都在这。先看清：限不限单／限量、能不能叠加、是否必须搭配正价消费，这类价通常撑不过两周。</p>")
+        copy_lines.append("【引流价·力度最大先看这里】")
+        for r in bait:
+            emit(r, "deal hot")
+
+    for rank, title in groups.items():
+        group = [r for r in rest if r["rank"] == rank]
+        if not group:
+            continue
+        parts.append(f"<h2>{title}（{len(group)}）</h2>")
+        copy_lines.append(f"【{title}】")
+        for r in group:
+            emit(r)
+
+    if pend:
+        parts.append(f"<h2>未生效（{len(pend)}）</h2>")
+        for r in pend:
+            parts.append(f"<div class=\"deal\"><div class=\"row\"><span class=\"name\">{html.escape(r['poi_name'])}</span>"
+                         f"<span class=\"meta\">{html.escape(r['valid_from'] or '')} 起</span></div>"
+                         f"<div class=\"meta\">{html.escape(r['product'])}</div></div>")
+        copy_lines.append("【未生效】")
+        for r in pend:
+            copy_lines.append(f"{r['poi_name']}｜{r['product']}｜{r['valid_from'] or ''} 起")
+    if blk:
+        parts.append(f"<h2>因负面反馈剔除（{len(blk)}）</h2>")
+        for r in blk:
+            parts.append(f"<div class=\"deal\"><div class=\"row\"><span class=\"name\">{html.escape(r['poi_name'])}</span></div>"
+                         f"<div class=\"warn\">{html.escape(r['status_reason'])}</div></div>")
+        copy_lines.append("【负面剔除】")
+        for r in blk:
+            copy_lines.append(f"{r['poi_name']}｜{r['status_reason']}")
+    copy_text = "\n".join(copy_lines).strip()
+    parts.append(f"<pre id=\"copytext\" style=\"display:none\">{html.escape(copy_text)}</pre>")
+    parts.append("<div class=\"foot\">数据来自抖音本地生活团购页，每日更新；价格、库存、活动规则以平台结算页为准。</div></div></body></html>")
+    return "\n".join(parts)
