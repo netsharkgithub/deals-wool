@@ -217,3 +217,8 @@ deals.py add --city 银川 --items one.json    # 手动加单（刷到的券直�
 - 只补 `presence` 与 `price_history`（`source='backfill'`）。补录价不算正史，`price_stats` 会跳过它，所以「近 30 天最低 / 较上周涨跌」仍只认真实跑批的行——这是刻意的，别为了好看把 backfill 混进正史。
 - 日报里出现、库里没有的店按 `poi+product` 建 `status='archived'` 留档，不进今日推荐；某天没跑批就是那天没数据，不猜。
 - 只有 `.md` 日报能解析；只剩 `.html` 的城市补不了。
+## 平台会重置运行目录（必查）
+
+- 云主机每次新会话启动，平台可能把 `/runtime/user_skills/deals-wool` 与 `~/.doubao/agent_mode/workspace/.user_skills/deals-wool` 重新铺成**实体副本快照**（旧 `SKILL.md` + 旧库），软链会被顶掉。开工第一件事：`readlink -f` 看它是不是还指向仓内目录。
+- 被重置就 `mv` 成 `.deals-wool.stale-<时间戳>` 备份、再 `ln -s <云端仓>/skill/deals-wool <该路径>`；否则早上 8 点的任务会用旧脚本 + 旧库跑，出的日报和页面都是过期的。
+- 校验办法：`sha256sum /runtime/user_skills/deals-wool/scripts/store.py` 与仓内同文件一致；`deals.py status --city 银川` 走运行目录入口时看到的 `price_history` / `presence` 行数应当与仓内库相同。
