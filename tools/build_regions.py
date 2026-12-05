@@ -53,7 +53,8 @@ KNOWN_DB = {
     "640400": "guyuan", "640200": "shizuishan", "640181": "lingwu",
     "130000": "cangzhou", "130900": "cangzhou", "130929": "xianxian",
     "130982": "renqiu", "130981": "botou",
-    "120000": "tianjin", "120112": "jinnan",
+    "110000": "beijing", "120000": "tianjin", "120112": "jinnan",
+    "310000": "shanghai", "500000": "chongqing",
 }
 
 

@@ -54,6 +54,13 @@ check(len(n) == 1 and n[0]["adcode"] == "640100", "宁夏银川 → 640100")
 check(store.region_lookup("银川") and store.region_lookup("银川")[0]["adcode"] == "640100",
       "银川 精确命中 640100")
 
+# 4b) 直辖市的区并入整个市，不拆碎库；省直辖县级市仍独立
+check(store.city_slug("东城区") == "beijing", "东城区 → beijing（并入北京）")
+check(store.city_slug("浦东新区") == "shanghai", "浦东新区 → shanghai")
+check(store.city_slug("渝中区") == "chongqing", "渝中区 → chongqing")
+check(store.city_slug("石河子市") == "659001", "石河子市 → 659001（兵团市独立）")
+check(store.city_slug("仙桃市") == "429004", "仙桃市 → 429004（省直辖独立）")
+
 # 5) 完全对不上的输入不许抛异常
 s = store.city_slug("阿斯哈图石林")
 check(isinstance(s, str) and s, "未知名有兜底 slug，不抛异常（%s）" % s)
