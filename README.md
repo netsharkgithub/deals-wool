@@ -88,7 +88,22 @@ deals.py add --city 银川 --items one.json --gate   # 达人来源，先过文�
 - `--compact N` 只渲前 N 条精选（引流价取最低 4 条 + 新增→变价→常驻填满），页面本身始终全量
 - 页面**不加任何功能按钮**：手机 WebView 里剪贴板、跨域取图、长按保存都不可用，要图就出服务端长图
 
-### 11. 运维命令
+### 11. 全国基础单位（任意地名都能落地）
+
+到县级的骨架索引：31 省 / 334 地 / 2851 县，另记 124 个开发区、管理区（标 `formal=0`，不当作城市）。存在 `data\regions.db`，由 `tools/build_regions.py` 从公开行政区划数据集生成，全部 6 位 adcode，省地县父子可回溯。
+
+```bash
+python tools/build_regions.py            # 生成 regions.db（CSV 缓存在 .regions_cache\）
+deals.py geo --city 兴庆区                # adcode / 层级 / 父级 / 实际库名 / 是否已有库 / 条数
+deals.py geo --city 徐州鼓楼区            # 同名区要写全，全国“鼓楼区”有 4 处
+```
+
+- 区县**默认并入所属地级市库**（兴庆区 → `deals-yinchuan.db`），不拆碎片库；省直辖县级市（济源、仙桃、五指山）父级是虚拟节点，独立建库；功能区按自己的 adcode 单独一套
+- 真要按区县单独攒基线时加 `--carve`，库名用 adcode（`deals-640104.db`）
+- 表**不进仓库**（`*.db` 全在 `.gitignore`），两端各自跑一遍构建或互拷；缺表时 `geo` 会提示，`city_slug()` 退回旧的 12 城硬编码，老库不受影响
+- 校验：`tests\regions_check.py`（层级/adcode/父子）、`tests\city_resolve_check.py`（12 个老城库名必须一字不变）
+
+### 12. 运维命令
 
 - `prune --keep-days 3`：只清 `reports/` 里的图、页、日报（`shot` 成功后会自动跑一次）
 - `export` / `import --mode replace|merge`：整库导出 JSON / 灌回（先自动备份 `.bak-时间戳`），用于两端数据对齐
@@ -103,15 +118,15 @@ E:\Project\本地薅羊毛MCP\
 ├── daily.py          每日跑批 CLI
 ├── mcp.example.json  MCP 配置模板（真 mcp.json 由 tools/make_config.py 生成）
 ├── seed\             各城基线种子
-├── data\             deals-<slug>.db（银川、吴忠等）
+├── data\             deals-<slug>.db（银川、吴忠等）、regions.db（全国基础单位索引）
 ├── reports\          每日 Markdown 日报（跑起来后生成）
-├── tests\            selfcheck.py / price_history_check.py / presence_check.py
+├── tests\            selfcheck.py / price_history_check.py / presence_check.py / backfill_check.py / regions_check.py / city_resolve_check.py
 ├── requirements.txt  依赖锁（Pillow 13.0.0，两端一致）
-├── tools\            make_config.py / sync-to-deploy.ps1 / sync-to-deploy.sh
+├── tools\            make_config.py / sync-to-deploy.ps1 / sync-to-deploy.sh / build_regions.py / backfill_from_reports.py
 └── skill\deals-wool\ 技能版（分享页 + 长图）
     ├── SKILL.md      技能说明（跑批口径、红线、命令）
     ├── scripts\      deals.py、store.py
-    ├── data\         各城库（银川/吴忠/献县/灵武/天津）
+    ├── data\         各城库（银川/吴忠/献县/灵武/天津）+ regions.db
     └── seeds\        种子
 ```
 

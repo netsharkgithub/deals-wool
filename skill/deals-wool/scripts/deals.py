@@ -314,7 +314,7 @@ def _s_caption(v) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["init", "ingest", "validate", "list", "report", "status", "share", "shot",
-                                    "cities", "prune", "export", "import", "caption-gate", "add"])
+                                    "cities", "prune", "export", "import", "caption-gate", "add", "geo"])
     ap.add_argument("--city", default=store.DEFAULT_CITY)
     ap.add_argument("--items")
     ap.add_argument("--seed")
@@ -327,7 +327,11 @@ def main() -> None:
     ap.add_argument("--from", dest="src", default="", help="import 输入文件")
     ap.add_argument("--mode", choices=["replace", "merge"], default="replace")
     ap.add_argument("--gate", action="store_true", help="add 时强制过达人文案闸门（caption-gate）")
+    ap.add_argument("--carve", action="store_true",
+                    help="县级区划单独建库（默认并入所属地级市，避免一堆空库）")
     ns = ap.parse_args()
+
+    store.CARVE_DISTRICT = bool(ns.carve)
 
     city = store._city_clean(ns.city)
     slug = store.city_slug(city)
@@ -355,6 +359,45 @@ def main() -> None:
             })
             c.close()
         print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+
+    if ns.cmd == "geo":
+        raw = "" if ns.city is None else str(ns.city).strip()
+        hits = store.region_lookup(raw) or store.region_lookup(city)
+        if not hits:
+            raise SystemExit(
+                f"基础单位里对不上：{city}。用全名带上级再试，如 徐州市鼓楼区，"
+                f"或先跑 tools/build_regions.py 生成 regions.db")
+        by_code = {r["adcode"]: r for r in store._regions()}
+        rows = []
+        for r in hits:
+            p = by_code.get(r["parent"] or "")
+            own = r.get("db_slug") or r.get("slug") or r["adcode"]
+            merged = None
+            if r["level"] == 3 and r.get("formal") and p and p.get("formal"):
+                merged = p
+            slug_i = own if (store.CARVE_DISTRICT or not merged) else (
+                merged.get("db_slug") or merged.get("slug") or merged["adcode"])
+            db_i = os.path.join(DATA_DIR, f"deals-{slug_i}.db")
+            item = {
+                "name": r["name"],
+                "adcode": r["adcode"],
+                "level": {1: "省", 2: "地", 3: "县"}.get(r["level"], r["level"]),
+                "kind": r["kind"],
+                "formal": bool(r["formal"]),
+                "parent": (p["name"] if p else ""),
+                "slug": slug_i,
+                "db": os.path.basename(db_i),
+                "exists": os.path.exists(db_i),
+                "carved_slug": own,
+                "merged_into": (merged["name"] if merged and not store.CARVE_DISTRICT else ""),
+            }
+            if os.path.exists(db_i):
+                c = store.connect(db_i)
+                item["items"] = c.execute("SELECT COUNT(*) c FROM items").fetchone()["c"]
+                c.close()
+            rows.append(item)
+        print(json.dumps(rows if len(rows) > 1 else rows[0], ensure_ascii=False, indent=2))
         return
 
     if ns.cmd == "export":

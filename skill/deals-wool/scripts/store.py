@@ -49,10 +49,132 @@ def _city_clean(city) -> str:
     return c or DEFAULT_CITY
 
 
+# ---- 全国基础单位（regions.db） -----------------------------------
+# 由 tools/build_regions.py 生成：31 省 / 334 地 / 2851 县（另 124 个功能区）。
+# 这里只做"地名 → 库名"的解析，不碰抓取数据。
+def _find_regions_db() -> str:
+    """regions.db 可能跟脚本同目录，也可能在技能根/data（两套 store.py 结构不同）。"""
+    env = os.environ.get("DEALS_REGIONS_DB")
+    if env:
+        return env
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in ("data", os.path.join("..", "data"), os.path.join("..", "..", "data")):
+        p = os.path.join(here, rel, "regions.db")
+        if os.path.exists(p):
+            return os.path.abspath(p)
+    return os.path.join(here, "data", "regions.db")
+
+
+REGIONS_DB = _find_regions_db()
+PLACE_TAILS = ("自治区", "特别行政区", "自治州", "自治县", "市辖区", "省直辖", "地区", "省", "县", "区", "市", "盟", "旗")
+_PLACE_TAILS = tuple(sorted(PLACE_TAILS, key=len, reverse=True))  # 长后缀先剥，"自治区"不能被"区"吃掉
+_regions_cache = None
+# 县级默认并入所属地级市库（一个区县的羊毛量撑不起一套基线，拆开就是一堆空库）。
+# 只有父级是虚拟节点（省直辖县级市）或显式要独立建库时才用区县自己的 adcode。
+CARVE_DISTRICT = False
+
+
+def _regions() -> list[dict]:
+    global _regions_cache
+    if _regions_cache is None:
+        rows = []
+        if os.path.exists(REGIONS_DB):
+            conn = sqlite3.connect(REGIONS_DB)
+            conn.row_factory = sqlite3.Row
+            rows = [dict(r) for r in conn.execute(
+                "SELECT adcode,name,level,parent,kind,formal,slug,db_slug "
+                "FROM regions ORDER BY level,adcode")]
+            conn.close()
+        _regions_cache = rows
+    return _regions_cache
+
+
+_SHORT_PROV = {
+    "内蒙古自治区": "内蒙古", "广西壮族自治区": "广西", "宁夏回族自治区": "宁夏",
+    "新疆维吾尔自治区": "新疆", "西藏自治区": "西藏",
+    "香港特别行政区": "香港", "澳门特别行政区": "澳门",
+}
+
+
+def _bare(name) -> str:
+    n = "" if name is None else str(name).strip()
+    if n in _SHORT_PROV:
+        return _SHORT_PROV[n]
+    for t in _PLACE_TAILS:
+        if len(n) > len(t) and n.endswith(t):
+            return n[: -len(t)]
+    return n
+
+
+def region_lookup(name: str) -> list[dict]:
+    """地名 → 候选基础单位。
+
+    依次尝试：全名精确 → 去后缀同名 → "父名+子名"连写（宁夏银川 / 徐州鼓楼区）
+    → 名字后缀 → 包含关系。歧义（如"鼓楼区"4 处）返回多条，由调用方收窄。
+    """
+    q = "" if name is None else str(name).strip()
+    if not q or not _regions():
+        return []
+    rs = _regions()
+    exact = [r for r in rs if r["name"] == q]
+    if exact:
+        return exact
+    bare = _bare(q)
+    if not bare:
+        return []
+    hit = [r for r in rs if _bare(r["name"]) == bare]
+    if hit:
+        return hit
+
+    by_code = {r["adcode"]: r for r in rs}
+    composed = []
+    for r in rs:
+        if r["level"] < 2:
+            continue
+        p = by_code.get(r["parent"] or "")
+        if not p:
+            continue
+        for pn in (p["name"], _bare(p["name"])):
+            for rn in (r["name"], _bare(r["name"])):
+                if q == pn + rn:
+                    composed.append(r)
+    if composed:
+        return composed
+
+    suffix = [r for r in rs if r["level"] >= 2 and len(q) > len(r["name"])
+              and q.endswith(r["name"])]
+    pool = suffix or [r for r in rs if r["level"] >= 2 and bare in r["name"]]
+    if len(pool) > 1:
+        narrowed = []
+        for r in pool:
+            p = by_code.get(r["parent"] or "")
+            if p and _bare(p["name"]) and _bare(p["name"]) in q:
+                narrowed.append(r)
+        if narrowed:
+            return narrowed
+    return pool[:8]
+
+
+def region_of(city: str) -> dict | None:
+    """唯一命中时返回该基础单位，歧义或无命中返回 None。"""
+    hit = region_lookup(city)
+    return hit[0] if len(hit) == 1 else None
+
+
 def city_slug(city: str) -> str:
     name = _city_clean(city)
     if name in CITY_SLUGS:
         return CITY_SLUGS[name]
+    hit = region_lookup(name)
+    if len(hit) == 1:
+        r = hit[0]
+        if r["level"] == 3 and not CARVE_DISTRICT and r.get("formal"):
+            p = next((x for x in _regions() if x["adcode"] == r["parent"]), None)
+            if p and p.get("formal"):          # 父级是实体地级市才并库
+                r = p
+        if r.get("db_slug"):
+            return r["db_slug"]
+        return r.get("slug") or r["adcode"]  # 6 位 adcode，全国唯一
     ascii_slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     return ascii_slug or "unknown"
 
