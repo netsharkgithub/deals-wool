@@ -99,7 +99,9 @@ deals.py geo --city 徐州鼓楼区            # 同名区要写全，全国“�
 ```
 
 - 区县**默认并入所属地级市库**（兴庆区 → `deals-yinchuan.db`），不拆碎片库；直辖市的区并入整市（东城区 → `deals-beijing.db`、浦东新区 → `deals-shanghai.db`）；省直辖县级市（济源、仙桃、五指山、石河子）父级是虚拟节点，独立建库；功能区按自己的 adcode 单独一套
-- 按这个口径，全国铺满也就 **375 套左右**（334 个实体地级 + 32 个省直辖县级单位 + 4 个直辖市 + 5 个历史县级库），不是 2851 套
+- 按这个口径，全国铺满 **374 套**（333 个实体地级 + 4 个直辖市 + 32 个省直辖县级单位 + 5 个历史县级库），不是 2851 套
+- `deals.py targets` 查台账：总数/已建/待建、按省分布、每套的 adcode 与库名；`--status built|pending`、`--province 河北`、`--json`
+- **不预建空库**：跑到哪个城市才建哪个库，空库只会把 `cities`、`export` 拖慢
 - 真要按区县单独攒基线时加 `--carve`，库名用 adcode（`deals-640104.db`）
 - 表**不进仓库**（`*.db` 全在 `.gitignore`），两端各自跑一遍构建或互拷；缺表时 `geo` 会提示，`city_slug()` 退回旧的 12 城硬编码，老库不受影响
 - 校验：`tests\regions_check.py`（层级/adcode/父子）、`tests\city_resolve_check.py`（12 个老城库名必须一字不变）

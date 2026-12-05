@@ -27,9 +27,9 @@ q = lambda s, *a: c.execute(s, a).fetchone()[0]
 
 
 check(q("select count(*) from regions") == 3348, "总行 3348（31 省 + 342 地 + 2975 县含功能区）")
-check(q("select count(*) from regions where formal=1") == 3216, "正式基础单位 3216")
+check(q("select count(*) from regions where formal=1") == 3215, "正式基础单位 3215")
 check(q("select count(*) from regions where level=1") == 31, "省级 31")
-check(q("select count(*) from regions where level=2 and formal=1") == 334, "实体地级 334")
+check(q("select count(*) from regions where level=2 and formal=1") == 333, "实体地级 333")
 check(q("select count(*) from regions where level=3 and formal=1") == 2851, "正式县级 2851")
 check(q("select count(*) from regions where level=3 and formal=0") == 124, "功能区 124（标 dev，不当城市）")
 check(q("select count(*) from regions where adcode in ('441900','442000','460400') and level=2") == 3,
@@ -61,6 +61,7 @@ for name, slug in [("银川市", "yinchuan"), ("天津市", "tianjin"), ("献县
 
 # 直辖市：虚拟地级节点保留，县级挂在它下面
 check(q("select formal from regions where adcode='110100'") == 0, "北京 110100 是虚拟节点")
+check(q("select formal from regions where adcode='500200'") == 0, "重庆 500200「县」也是虚拟节点")
 check(q("select count(*) from regions where parent='110100'") == 16, "北京下 16 个区")
 
 c.close()

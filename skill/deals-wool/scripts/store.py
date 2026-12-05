@@ -72,6 +72,7 @@ _regions_cache = None
 # 县级默认并入所属地级市库（一个区县的羊毛量撑不起一套基线，拆开就是一堆空库）。
 # 只有父级是虚拟节点（省直辖县级市）或显式要独立建库时才用区县自己的 adcode。
 CARVE_DISTRICT = False
+DIRECT_CITIES = {"110000", "120000", "310000", "500000"}
 
 
 def _regions() -> list[dict]:
@@ -172,10 +173,10 @@ def city_slug(city: str) -> str:
             p = next((x for x in _regions() if x["adcode"] == r["parent"]), None)
             if p and p.get("formal"):
                 r = p                          # 实体地级市：并进去
-            elif p and "市辖区" in p["name"]:
+            elif p and not p.get("formal"):
                 g = next((x for x in _regions() if x["adcode"] == p["parent"]), None)
-                if g:
-                    r = g                      # 直辖市的区：并到整个市，别拆成几十个碎库
+                if g and g["adcode"] in DIRECT_CITIES:
+                    r = g                      # 直辖市的区/县：并到整个市，别拆成几十个碎库
         if r.get("db_slug"):
             return r["db_slug"]
         return r.get("slug") or r["adcode"]  # 6 位 adcode，全国唯一

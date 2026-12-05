@@ -314,7 +314,7 @@ def _s_caption(v) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["init", "ingest", "validate", "list", "report", "status", "share", "shot",
-                                    "cities", "prune", "export", "import", "caption-gate", "add", "geo"])
+                                    "cities", "prune", "export", "import", "caption-gate", "add", "geo", "targets"])
     ap.add_argument("--city", default=store.DEFAULT_CITY)
     ap.add_argument("--items")
     ap.add_argument("--seed")
@@ -327,6 +327,9 @@ def main() -> None:
     ap.add_argument("--from", dest="src", default="", help="import 输入文件")
     ap.add_argument("--mode", choices=["replace", "merge"], default="replace")
     ap.add_argument("--gate", action="store_true", help="add 时强制过达人文案闸门（caption-gate）")
+    ap.add_argument("--status", choices=["all", "built", "pending"], default="all")
+    ap.add_argument("--province", default="", help="targets 按省过滤（写省名片段，如 河北）")
+    ap.add_argument("--json", action="store_true", help="targets 输出 JSON")
     ap.add_argument("--carve", action="store_true",
                     help="县级区划单独建库（默认并入所属地级市，避免一堆空库）")
     ns = ap.parse_args()
@@ -359,6 +362,92 @@ def main() -> None:
             })
             c.close()
         print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+
+    if ns.cmd == "targets":
+        # 375 个目标库台账：实体地级 + 直辖市整体 + 省直辖县级单位 + 历史已独立县级库。
+        # 只报"该建哪些、建了哪些"，不预建空库（空库会把 cities/export 拖成噪音）。
+        rs = store._regions()
+        if not rs:
+            raise SystemExit("没有 regions.db，先跑 tools/build_regions.py")
+        by_code = {r["adcode"]: r for r in rs}
+        direct = {"110000", "120000", "310000", "500000"}
+        targets, seen = [], set()
+
+        def add_target(r, why):
+            slug_i = r.get("db_slug") or r.get("slug") or r["adcode"]
+            if slug_i in seen:
+                return
+            seen.add(slug_i)
+            p = by_code.get(r["parent"] or "")
+            prov, cur = r["name"], r
+            for _ in range(4):                      # 一律上溯到省级，方便按省统计
+                if cur["level"] == 1:
+                    break
+                par = by_code.get(cur["parent"] or "")
+                if not par:
+                    break
+                cur, prov = par, par["name"]
+            db_i = os.path.join(DATA_DIR, f"deals-{slug_i}.db")
+            item = {"name": r["name"], "adcode": r["adcode"], "slug": slug_i,
+                    "province": prov,
+                    "why": why, "exists": os.path.exists(db_i), "items": 0}
+            if item["exists"]:
+                c = store.connect(db_i)
+                item["items"] = c.execute("SELECT COUNT(*) c FROM items").fetchone()["c"]
+                c.close()
+            targets.append(item)
+
+        for r in rs:
+            if r["level"] == 2 and r["formal"]:
+                add_target(r, "地级")
+            elif r["level"] == 1 and r["adcode"] in direct:
+                add_target(r, "直辖市")
+            elif r["level"] == 3 and r["formal"]:
+                p = by_code.get(r["parent"] or "")
+                if p and not p["formal"]:
+                    g = by_code.get(p["parent"] or "")
+                    # 直辖市的区/县并进整市，不算独立目标
+                    if not (g and g["adcode"] in store.DIRECT_CITIES):
+                        add_target(r, "省直辖县级")
+        for nm in ("献县", "任丘", "泊头", "灵武", "津南区"):
+            hit = store.region_lookup(nm)
+            if hit:
+                add_target(hit[0], "历史县级库")
+
+        built = [t for t in targets if t["exists"]]
+        pending = [t for t in targets if not t["exists"]]
+        shown = targets
+        if ns.status == "built":
+            shown = built
+        elif ns.status == "pending":
+            shown = pending
+        if ns.province:
+            shown = [t for t in shown if ns.province in t["province"]]
+        if ns.limit:
+            shown = shown[: ns.limit]
+        if ns.json:
+            print(json.dumps({"total": len(targets), "built": len(built),
+                              "pending": len(pending), "rows": shown},
+                             ensure_ascii=False, indent=2))
+            return
+        print(f"目标 {len(targets)} · 已建 {len(built)} · 待建 {len(pending)}")
+        if built:
+            print("已建：" + "、".join(f"{t['name']} {t['items']}" for t in built))
+        by_prov = {}
+        for t in targets:
+            d = by_prov.setdefault(t["province"], [0, 0])
+            d[0] += 1
+            if t["exists"]:
+                d[1] += 1
+        items = by_prov.items()
+        if ns.province:
+            items = [(k, v) for k, v in items if ns.province in k]
+        print("按省（目标/已建）：" + "｜".join(f"{k} {v[0]}/{v[1]}" for k, v in items))
+        for t in shown:
+            mark = "已建" if t["exists"] else "待建"
+            head = t["name"] if t["province"] == t["name"] else f"{t['province']} {t['name']}"
+            print(f"  {head} {t['adcode']} {t['slug']} {mark}")
         return
 
     if ns.cmd == "geo":

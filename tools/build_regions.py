@@ -98,7 +98,8 @@ def build(db_path: str, cache: str, updated: str) -> dict:
                      pc, KNOWN_DB.get(pc), None, None, None, updated))
     for c in C:
         name = c["name"]
-        virtual = ("市辖区" in name) or ("省直辖" in name) or ("自治区直辖" in name)
+        virtual = (("市辖区" in name) or ("省直辖" in name)
+                   or ("自治区直辖" in name) or name == "县")
         cc = pad(c["code"])
         rows.append((cc, name, 2, pad(c["provinceCode"]),
                      "virtual" if virtual else "city", 0 if virtual else 1,
