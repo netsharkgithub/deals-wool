@@ -210,3 +210,10 @@ deals.py add --city 银川 --items one.json    # 手动加单（刷到的券直�
 - **提交只从电脑端做**：`commit` + `push` 一律在本机仓执行（云端没有推送凭据），云主机只 `git pull --ff-only` 跟随。云端工作区有本地改动就先 `git checkout --` 丢掉再 pull，别在云端提交。
 - **两端数据同步（不入仓、不入远端）**：以云端为准。云端 `deals.py export --city 银川 --out dump.json` → 传到本机 → 本机 `deals.py import --city 银川 --from dump.json --mode replace`（先自动备份成 `.bak-时间戳`）。跑到 `status` 显示两端 items/active 数字一致再算完；要反向补也可以用同一对命令，别手改 db。
 
+
+## 补数据（历史日报回填）
+
+- 命令：`tools/backfill_from_reports.py --db <库> --city <城> --reports <日报目录> [--write]`；不加 `--write` 只对账。
+- 只补 `presence` 与 `price_history`（`source='backfill'`）。补录价不算正史，`price_stats` 会跳过它，所以「近 30 天最低 / 较上周涨跌」仍只认真实跑批的行——这是刻意的，别为了好看把 backfill 混进正史。
+- 日报里出现、库里没有的店按 `poi+product` 建 `status='archived'` 留档，不进今日推荐；某天没跑批就是那天没数据，不猜。
+- 只有 `.md` 日报能解析；只剩 `.html` 的城市补不了。

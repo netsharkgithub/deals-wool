@@ -193,6 +193,25 @@ cd E:\Project\本地薅羊毛MCP\skill\deals-wool\scripts
 
 生成的 `command` 就是本机 `.venv` 解释器，`args` 是本机 `server.py` 绝对路径 + `--city`。换城市用 `--city 吴忠`；`mcp.example.json` 是模板，仅作对照。
 
+## 补数据（把历史日报回填成日明细）
+
+`reports/` 里留着的历史日报（`deals-<slug>-YYYY-MM-DD.md`）能回填成最小粒度：那天哪条在榜、那条多少钱。
+
+```powershell
+& 'D:\BuildTools\Python313\python.exe' tools\backfill_from_reports.py --db skill\deals-wool\data\deals-yinchuan.db --city 银川 --reports skill\deals-wool\reports --write
+```
+
+```bash
+.venv/bin/python tools/backfill_from_reports.py --db skill/deals-wool/data/deals-yinchuan.db --city 银川 --reports skill/deals-wool/reports --write
+```
+
+口径（别改）：
+
+- 只写 `presence`（那天在榜）和 `price_history`（那天的价，`source='backfill'`）；不加 `--write` 是 dry-run，只打对账清单（天数、条数、孤儿、冲突）。
+- 补录的价**不算正史**，不参与「近 30 天最低 / 较上周涨跌」——那两个只用真实跑批攒出来的行。
+- 日报里出现过、库里已经没有的店（下架、改名）：按 `poi+product` 建一条 `status='archived'` 留档，不进今日推荐。
+- 某天没跑批就是那天没数据，不猜、不平移；同日同条价格冲突时保留原有行，脚本在 `conflicts` 里报出来。
+- 历史日报只有 `.md` 才能解析，只有 `.html` 的城市（如灵武、吴忠）补不了，别硬凑。
 ## 与云主机的关系
 
 - **代码同源**：同一个 GitHub 仓。提交与推送只在电脑端做（云端没有推送凭据），云主机只 `git pull --ff-only` 跟随。
