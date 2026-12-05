@@ -14,6 +14,7 @@
   python3 deals.py export --city 吴忠 --out d.json  # 整库导出（两端同步用）
   python3 deals.py import --city 吴忠 --from d.json --mode replace
   python3 deals.py caption-gate --items cap.json  # 达人视频文案达标判定
+  python3 deals.py add --city 银川 --items one.json   # 手动加单（刷到的券直接入库）
 
 每个城市一套库和种子：data/deals-<slug>.db、seeds/deals_seed_<slug>_<date>.json，
 互不共享基线，"新增/变动"只在同一城市内有意义。
@@ -77,7 +78,8 @@ def fmt_row(r: dict) -> str:
     disc = f" {r['discount']}" if r["discount"] else ""
     tag = {"new": "新增", "changed": "变动", "changed_up": "涨价",
            "unchanged": "既定", "cold": "基线"}.get(r["rank_label"], "")
-    return f"[{tag}] {r['poi_name']}｜{r['product']}｜{price}{disc}｜{r['address']}"
+    extra = "".join(f"〔{x}〕" for x in (store.presence_note(r), store.expiry_note(r)) if x)
+    return f"[{tag}] {r['poi_name']}{extra}｜{r['product']}｜{price}{disc}｜{r['address']}"
 
 
 def find_chrome() -> str | None:
@@ -220,7 +222,7 @@ def prune_reports(keep_days: int = 3) -> dict:
 
 
 DUMP_FORMAT = "deals-wool/1"
-DUMP_TABLES = ("items", "seeds", "seed_items", "runs", "meta", "price_history")
+DUMP_TABLES = ("items", "seeds", "seed_items", "runs", "meta", "price_history", "presence")
 
 
 def dump_db(conn, city: str) -> dict:
@@ -312,7 +314,7 @@ def _s_caption(v) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["init", "ingest", "validate", "list", "report", "status", "share", "shot",
-                                    "cities", "prune", "export", "import", "caption-gate"])
+                                    "cities", "prune", "export", "import", "caption-gate", "add"])
     ap.add_argument("--city", default=store.DEFAULT_CITY)
     ap.add_argument("--items")
     ap.add_argument("--seed")
@@ -324,6 +326,7 @@ def main() -> None:
     ap.add_argument("--out", default="", help="export 输出文件")
     ap.add_argument("--from", dest="src", default="", help="import 输入文件")
     ap.add_argument("--mode", choices=["replace", "merge"], default="replace")
+    ap.add_argument("--gate", action="store_true", help="add 时强制过达人文案闸门（caption-gate）")
     ns = ap.parse_args()
 
     city = store._city_clean(ns.city)
@@ -400,6 +403,46 @@ def main() -> None:
     db = ns.db or db_path_for(city)
     conn = store.connect(db)
     store.set_city(conn, city)
+
+    if ns.cmd == "add":
+        if not ns.items:
+            raise SystemExit("需要 --items 待加条目 JSON（单条对象或 items 数组）")
+        recs = load_items(ns.items)
+        ok, bad = [], []
+        for rec in recs:
+            rec = dict(rec)
+            if not _s_caption(rec.get("poi_name")) or not _s_caption(rec.get("product")):
+                bad.append({"poi_name": _s_caption(rec.get("poi_name")), "reason": "缺门店名或套餐名"})
+                continue
+            if ns.gate:
+                g = caption_gate(rec)
+                if not g["ok"]:
+                    bad.append({"poi_name": _s_caption(rec.get("poi_name")),
+                                "reason": "；".join(g["reasons"])})
+                    continue
+            src = []
+            if _s_caption(rec.get("account")):
+                src.append("达人 @" + _s_caption(rec["account"]).lstrip("@"))
+            if _s_caption(rec.get("video_url")):
+                src.append(_s_caption(rec["video_url"]))
+            note = "手动加单" + (" · " + " ".join(src) if src else "")
+            if _s_caption(rec.get("note")):
+                note += "；" + _s_caption(rec["note"])
+            rec["note"] = note
+            rec.setdefault("city", city)
+            ok.append(rec)
+        rows = store.add_items(conn, ok, rank=0, ref_day=ref) if ok else []
+        for r in rows:
+            print(fmt_row(r))
+            if r["status"] != "active":
+                print(f"    状态 {r['status']}：{r['status_reason']}")
+        os.makedirs(REPORT_DIR, exist_ok=True)
+        path = os.path.join(REPORT_DIR, f"deals-{slug}-{ref.isoformat()}.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(store.report_markdown(conn))
+        print(json.dumps({"city": city, "added": len(rows), "skipped": len(bad),
+                          "skipped_detail": bad, "report": path}, ensure_ascii=False))
+        return
 
     if ns.cmd == "init":
         seed_file = ns.seed or latest_seed(city)

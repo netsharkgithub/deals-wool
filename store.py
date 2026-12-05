@@ -137,6 +137,11 @@ CREATE TABLE IF NOT EXISTS price_history (
     content_hash TEXT,
     PRIMARY KEY (item_id, seen_at)
 );
+CREATE TABLE IF NOT EXISTS presence (
+    item_id TEXT,
+    day TEXT,
+    PRIMARY KEY (item_id, day)
+);
 """
 
 RANK_LABELS = {0: "new", 1: "changed", 2: "unchanged"}
@@ -155,6 +160,7 @@ def connect(db_path: str = DEFAULT_DB) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
 
 
@@ -195,6 +201,28 @@ def _parse_date(v):
     if m:
         return date(date.today().year, int(m.group(1)), int(m.group(2)))
     return None
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """老库补数据：presence 是后加的表，第一次连上时按 first_seen/last_seen 回填。
+
+    只回填这两个已知日期，不做"每天都出现过"的猜测——宁可少报天数，不能虚报在榜时长。
+    """
+    try:
+        n = conn.execute("SELECT COUNT(*) c FROM presence").fetchone()["c"]
+    except sqlite3.Error:
+        return
+    if n:
+        return
+    rows = set()
+    for r in conn.execute("SELECT id, first_seen, last_seen FROM items"):
+        for raw in (r["first_seen"], r["last_seen"]):
+            d = _parse_date(raw)
+            if d:
+                rows.add((r["id"], d.isoformat()))
+    if rows:
+        conn.executemany("INSERT OR IGNORE INTO presence (item_id, day) VALUES (?,?)", list(rows))
+        conn.commit()
 
 
 def evaluate_validity(item: dict, ref_day: date) -> tuple[str, str]:
@@ -274,6 +302,9 @@ def _upsert(conn: sqlite3.Connection, item: dict, rank: int, ref_day: date) -> N
             " VALUES (?,?,?,?)",
             (iid, datetime.now(TZ).isoformat(timespec="microseconds"), item.get("price"), chash),
         )
+    # 每见到一次就落一天的"在榜"痕迹（同一天重复跑只算一天），用来算在榜天数和"新上榜"
+    conn.execute("INSERT OR IGNORE INTO presence (item_id, day) VALUES (?,?)",
+                 (iid, ref_day.isoformat()))
 
 
 def seed(conn: sqlite3.Connection, items: list[dict], label: str = "") -> dict:
@@ -355,6 +386,8 @@ def ingest(conn: sqlite3.Connection, items: list[dict], ref_day: date | None = N
     key = lambda r: (r["rank"], r["price"] if r["price"] is not None else 1e9)
     new.sort(key=key); changed.sort(key=key); unchanged.sort(key=key)
     attach_price_stats(conn, new + changed + unchanged)
+    attach_expiry(new + changed + unchanged, ref_day)
+    attach_presence(conn, new + changed + unchanged, ref_day)
 
     run_id = "run-" + datetime.now(TZ).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     conn.execute(
@@ -466,12 +499,97 @@ def price_note(r: dict, days: int = HISTORY_DAYS) -> str:
     return ""
 
 
+EXPIRY_SOON_DAYS = 3
+
+
+def days_left(row: dict, ref_day: date | None = None) -> int | None:
+    """离截止还有几天；没有截止信息返回 None（不猜）。"""
+    ref = ref_day or today()
+    vt = _parse_date(row.get("valid_to"))
+    if vt:
+        d = (vt - ref).days
+        return d if d >= 0 else None
+    win = row.get("purchase_window_days")
+    if win:
+        base = _parse_date(row.get("last_seen")) or _parse_date(row.get("captured_at"))
+        if base:
+            d = (base + timedelta(days=int(win)) - ref).days
+            return d if d >= 0 else None
+    return None
+
+
+def attach_expiry(rows: list[dict], ref_day: date | None = None) -> list[dict]:
+    ref = ref_day or today()
+    for r in rows:
+        r["days_left"] = days_left(r, ref)
+    return rows
+
+
+def expiry_note(r: dict) -> str:
+    d = r.get("days_left")
+    if d is None:
+        return ""
+    if d == 0:
+        return "今天到期"
+    if d <= EXPIRY_SOON_DAYS:
+        return f"剩 {d} 天"
+    return ""
+
+
+def presence_map(conn: sqlite3.Connection) -> dict:
+    out = {}
+    for r in conn.execute(
+            "SELECT item_id, COUNT(*) n, MIN(day) first_day FROM presence GROUP BY item_id"):
+        out[r["item_id"]] = {"n": r["n"], "first": r["first_day"]}
+    return out
+
+
+def attach_presence(conn: sqlite3.Connection, rows: list[dict],
+                    ref_day: date | None = None) -> list[dict]:
+    """把"在榜几天、是不是今天第一次上榜"挂到条目上。"""
+    ref = (ref_day or today()).isoformat()
+    m = presence_map(conn)
+    for r in rows:
+        p = m.get(r.get("id")) or {}
+        r["days_on"] = p.get("n", 0)
+        r["first_day"] = p.get("first")
+        r["is_new_today"] = p.get("first") == ref
+    return rows
+
+
+def presence_note(r: dict) -> str:
+    if r.get("is_new_today"):
+        return "新上榜"
+    n = r.get("days_on") or 0
+    if n >= 2:
+        return f"在榜 {n} 天"
+    return ""
+
+
+def add_items(conn: sqlite3.Connection, items: list[dict], rank: int = 0,
+              ref_day: date | None = None) -> list[dict]:
+    """手动加单：直接 upsert（走同一套有效期/负面判定），不建种子、不记 run。"""
+    ref = ref_day or today()
+    out = []
+    for it in items:
+        _upsert(conn, it, rank=rank, ref_day=ref)
+        out.append(dict(conn.execute("SELECT * FROM items WHERE id=?",
+                                     (item_id_of(it),)).fetchone()))
+    conn.commit()
+    attach_price_stats(conn, out)
+    attach_expiry(out, ref)
+    attach_presence(conn, out, ref)
+    return out
+
+
 def list_active(conn: sqlite3.Connection, limit: int = 50, include_pending: bool = False) -> dict:
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='active' ORDER BY rank ASC, price ASC LIMIT ?", (limit,))]
     for r in rows:
         r.setdefault("rank_label", RANK_LABELS.get(r.get("rank"), ""))
     attach_price_stats(conn, rows)
+    attach_expiry(rows)
+    attach_presence(conn, rows)
     out = {"count": len(rows), "items": rows}
     if include_pending:
         out["pending"] = [dict(r) for r in conn.execute(
@@ -500,12 +618,25 @@ def report_markdown(conn: sqlite3.Connection) -> str:
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='active' ORDER BY rank ASC, price ASC")]
     attach_price_stats(conn, rows)
+    attach_expiry(rows)
+    attach_presence(conn, rows)
+    urgent = [r for r in rows if r.get("days_left") is not None and 0 <= r["days_left"] <= EXPIRY_SOON_DAYS]
+    urgent.sort(key=lambda r: (r["days_left"], r["price"] if r["price"] is not None else 1e9))
+    urgent_ids = {r["id"] for r in urgent}
+    rows = [r for r in rows if r["id"] not in urgent_ids]
     pend = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
     blk = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='blocked' ORDER BY price ASC")]
     lines = [f"# {get_city(conn)}薅羊毛日报（{today().isoformat()}）", "",
-             f"有效 {len(rows)} 条｜未生效 {len(pend)} 条｜因负面反馈剔除 {len(blk)} 条", ""]
+             f"有效 {len(rows) + len(urgent)} 条｜快到期 {len(urgent)} 条｜未生效 {len(pend)} 条｜因负面反馈剔除 {len(blk)} 条", ""]
+    if urgent:
+        lines += [f"## 快到期（{EXPIRY_SOON_DAYS} 天内，{len(urgent)} 条）", ""]
+        for r in urgent:
+            price = f"{r['price']:g} 元" if r["price"] is not None else "—"
+            lines.append(f"- **{r['poi_name']}**｜{r['product']}｜{price}｜{expiry_note(r)}"
+                         f"（截止 {r['valid_to'] or '未标注'}）")
+        lines.append("")
     for title, rank in [("今日新增", 0), ("有变动（价格/套餐）", 1), ("与种子一致", 2)]:
         group = [r for r in rows if r["rank"] == rank]
         if not group:
@@ -517,7 +648,11 @@ def report_markdown(conn: sqlite3.Connection) -> str:
             price += f"（{pnote}）" if pnote else ""
             extra = f"，{r['discount']}" if r["discount"] else ""
             bait = "【引流价】" if is_bait(r, get_city(conn)) else ""
-            lines.append(f"- {bait}**{r['poi_name']}**｜{r['product']}｜{price}{extra}｜{r['address']}")
+            pn = f"（{presence_note(r)}）" if presence_note(r) else ""
+            lines.append(f"- {bait}**{r['poi_name']}**{pn}｜{r['product']}｜{price}{extra}｜{r['address']}")
+            en = expiry_note(r)
+            if en:
+                lines.append(f"  - 截止：{r['valid_to'] or ''}（{en}）")
             if r["status_reason"]:
                 lines.append(f"  - 有效期：{r['status_reason']}")
             if r["negative"]:
@@ -715,14 +850,20 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='active' ORDER BY rank ASC, price ASC")]
     attach_price_stats(conn, rows)
+    attach_expiry(rows)
+    attach_presence(conn, rows)
     pend = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
     blk = [dict(r) for r in conn.execute("SELECT * FROM items WHERE status='blocked' ORDER BY price ASC")]
-    bait = sorted([r for r in rows if is_bait(r, city)],
+    urgent = [r for r in rows if r.get("days_left") is not None
+              and 0 <= r["days_left"] <= EXPIRY_SOON_DAYS]
+    urgent.sort(key=lambda r: (r["days_left"], r["price"] if r["price"] is not None else 1e9))
+    urgent_ids = {r["id"] for r in urgent}
+    bait = sorted([r for r in rows if r["id"] not in urgent_ids and is_bait(r, city)],
                   key=lambda r: (r["price"] if r["price"] is not None else 1e9))
-    rest = [r for r in rows if not is_bait(r, city)]
+    rest = [r for r in rows if r["id"] not in urgent_ids and not is_bait(r, city)]
     groups = {0: "今日新增", 1: "价格/套餐有变动", 2: "持续在售"}
-    sub_note = note or (f"有效 {len(rows)} 条（含引流价 {len(bait)} 条）"
+    sub_note = note or (f"有效 {len(rows)} 条（含引流价 {len(bait)} 条·快到期 {len(urgent)} 条）"
                         f"· 未生效 {len(pend)} 条 · 负面剔除 {len(blk)} 条")
     parts = [
         "<!doctype html><html lang=\"zh-CN\" data-canvas-width=\"760\" data-canvas-height=\"1580\"><head><meta charset=\"utf-8\">",
@@ -741,8 +882,14 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
             disc += "<span class=\"tag\">引流价</span>"
         pnote = price_note(r)
         if pnote:
-            cls = "up" if r.get("hist_is_up") else "low"
-            disc += f"<span class=\"tag {cls}\">{html.escape(pnote)}</span>"
+            pcls = "up" if r.get("hist_is_up") else "low"
+            disc += f"<span class=\"tag {pcls}\">{html.escape(pnote)}</span>"
+        pn = presence_note(r)
+        if pn:
+            disc += f"<span class=\"tag\">{html.escape(pn)}</span>"
+        en = expiry_note(r)
+        if en:
+            disc += f"<span class=\"tag up\">{html.escape(en)}</span>"
         neg = f"<div class=\"warn\">提醒：{html.escape(r['negative'])}</div>" if r["negative"] else ""
         share = r["share_url"] or ("https://www.douyin.com/search/" + quote(r["poi_name"]))
         kind = "团购页" if r["share_url"] else "抖音搜索"
@@ -755,9 +902,20 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
             f"<div class=\"meta\">{html.escape(r['conditions'] or '')}</div>{neg}{link}</div>"
         )
         copy_lines.append(f"{r['poi_name']}｜{r['product']}｜{price}{(' ' + r['discount']) if r['discount'] else ''}{('（' + pnote + '）') if pnote else ''}｜{r['address'] or ''}")
+        if pn:
+            copy_lines.append(f"　{pn}")
+        if en:
+            copy_lines.append(f"　截止 {r['valid_to'] or ''}（{en}）")
         if r["negative"]:
             copy_lines.append(f"　提醒：{r['negative']}")
         copy_lines.append("")
+
+    if urgent:
+        parts.append(f"<h2 class=\"hot\">快到期 · {EXPIRY_SOON_DAYS} 天内结束（{len(urgent)}）</h2>")
+        parts.append("<p class=\"hint\">按截止日排的，越靠前越急。过期平台就下架，券也不会再出现在结算页。</p>")
+        copy_lines.append("【快到期】")
+        for r in urgent:
+            emit(r, "deal hot")
 
     if bait:
         parts.append(f"<h2 class=\"hot\">引流价 · 力度最大先看这里（{len(bait)}）</h2>")
