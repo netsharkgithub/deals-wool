@@ -38,6 +38,15 @@ E:\Project\本地薅羊毛MCP\
 
 `data\` 下是 MCP 版自己的库，`skill\deals-wool\data\` 下是技能版的库，两边独立，别混用。
 
+## 交付边界：只给代码，不给数据
+
+这个仓是**给别人用的**，所以：
+
+- 只提交源代码、文档、配置模板（`mcp.example.json`、`requirements.txt`）；**不带任何采集数据**——库里是真实门店、价格、地址，属于使用者自己产生的数据；
+- `seed\`、`skill\deals-wool\seeds\` 里只有 `.gitkeep` 占位。第一次跑某城市直接 `ingest` 冷启动（记基线、`rank=2`、统计里给 `baseline`），想留基线就把当日 items 按 `seeds/deals_seed_<slug>_<日期>.json` 存好，次日 `init` 会读该城最新一个；
+- `data\*.db`、`reports\`、`.venv\`、`mcp.json` 都在 `.gitignore` 里，别强行 `git add -f`；
+- 我们自己的种子和库只留在各自的机器上，走本地/私有通道，不进这个仓。
+
 ## 环境：两端用同一套虚拟环境（关键）
 
 `.venv` 不进仓，两端各建一份，但**依赖版本锁定在 `requirements.txt`（Pillow 13.0.0）**，所以出图、裁边、主题表现一致。系统 Python 版本允许不同（本机 3.13.9、云主机 3.12.11），MCP 版零第三方依赖，只有技能版长图用 Pillow。

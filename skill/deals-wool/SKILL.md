@@ -23,6 +23,8 @@ description: 本地每日薅羊毛情报（多城市，按城市分库）。先�
 
 **新城市首跑（冷启动）**：库里还没有种子时，`ingest` 会把全部条目记为基线（`rank` 记 2、标签“基线”），不标“新增”，统计里单独给 `baseline` 计数。否则第二天会整城“全变新增”，榜单失真。
 
+**仓里不带种子**：`seeds/` 只有 `.gitkeep` 占位——种子里是真实门店、价格、地址，属于使用者自己的数据，交付物不夹带。第一次跑某城先直接 `ingest` 冷启动；想留基线，把当日 items 按 `seeds/deals_seed_<slug>_<日期>.json` 存好，次日 `init` 就能读。没有种子时 `init` 会报找不到文件，这是预期行为，不要伪造一份假种子。
+
 ## 命令
 
 解释器一律用仓内虚拟环境（两端 pip 版本锁在 `requirements.txt`，Windows 是 `.venv/Scripts/python.exe`，Linux 是 `.venv/bin/python`），不要用系统 `python`／`python3`，避免 Pillow 版本漂移导致出图差异。
