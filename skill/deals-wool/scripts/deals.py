@@ -241,11 +241,29 @@ def dump_db(conn, city: str) -> dict:
     }
 
 
-def restore_db(db: str, city: str, data: dict, mode: str = "replace") -> dict:
-    """把导出的 JSON 灌回库。replace=先备份再整库重建；merge=按主键覆盖合并。"""
+def restore_db(db: str, city: str, data: dict, mode: str = "replace",
+               keep_empty: bool = True) -> dict:
+    """把导出的 JSON 灌回库。replace=先备份再整库重建；merge=按主键覆盖合并。
+
+    keep_empty：源导出文件里某张表是空的、而目标库这张表有数据时，保留目标库的数据。
+    起因：云端 price_history 长期为 0 行，而电脑端有回填历史，直接 replace 会把 110 行清零。
+    要真正清空某表，显式传 --no-keep-empty。
+    """
     if not str(data.get("format", "")).startswith("deals-wool/"):
         raise SystemExit("不是 deals-wool 的导出文件（format 不匹配）")
     tables = data.get("tables") or {}
+    old = {}
+    if mode == "replace" and keep_empty and os.path.exists(db):
+        try:
+            c0 = store.connect(db)
+            for t in DUMP_TABLES:
+                try:
+                    old[t] = [dict(r) for r in c0.execute(f"SELECT * FROM {t}")]
+                except Exception:
+                    old[t] = []
+            c0.close()
+        except Exception:
+            old = {}
     backup = ""
     if mode == "replace" and os.path.exists(db):
         backup = db + ".bak-" + datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -257,8 +275,12 @@ def restore_db(db: str, city: str, data: dict, mode: str = "replace") -> dict:
     conn = store.connect(db)
     store.set_city(conn, city)
     counts = {}
+    kept = []
     for t in DUMP_TABLES:
         rows = tables.get(t) or []
+        if not rows and old.get(t):
+            rows = old[t]
+            kept.append(t)
         if not rows:
             counts[t] = 0
             continue
@@ -269,7 +291,8 @@ def restore_db(db: str, city: str, data: dict, mode: str = "replace") -> dict:
         counts[t] = len(rows)
     conn.commit()
     conn.close()
-    return {"db": db, "mode": mode, "backup": backup, "counts": counts}
+    return {"db": db, "mode": mode, "backup": backup, "counts": counts,
+            "kept_from_target": kept}
 
 
 CAPTION_MIN_CHARS = 120
@@ -326,6 +349,8 @@ def main() -> None:
     ap.add_argument("--out", default="", help="export 输出文件")
     ap.add_argument("--from", dest="src", default="", help="import 输入文件")
     ap.add_argument("--mode", choices=["replace", "merge"], default="replace")
+    ap.add_argument("--no-keep-empty", dest="no_keep_empty", action="store_true",
+                    help="import replace 时清空源里为空的表（默认保留目标库已有数据）")
     ap.add_argument("--gate", action="store_true", help="add 时强制过达人文案闸门（caption-gate）")
     ap.add_argument("--status", choices=["all", "built", "pending"], default="all")
     ap.add_argument("--province", default="", help="targets 按省过滤（写省名片段，如 河北）")
@@ -513,7 +538,8 @@ def main() -> None:
             raise SystemExit("需要 --from 导出文件")
         with open(ns.src, encoding="utf-8") as f:
             data = json.load(f)
-        res = restore_db(ns.db or db_path_for(city), city, data, ns.mode)
+        res = restore_db(ns.db or db_path_for(city), city, data, ns.mode,
+                         keep_empty=not ns.no_keep_empty)
         print(json.dumps(res, ensure_ascii=False))
         return
 
