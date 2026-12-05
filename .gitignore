@@ -23,3 +23,6 @@ reports/
 .idea/
 Thumbs.db
 desktop.ini
+
+# 全国区划源 CSV 缓存（可重新下载，不进仓）
+.regions_cache/
