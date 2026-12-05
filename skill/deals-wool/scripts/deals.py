@@ -434,14 +434,16 @@ def main() -> None:
         rows = store.add_items(conn, ok, rank=0, ref_day=ref) if ok else []
         for r in rows:
             r["rank_label"] = "new"
-        for r in rows:
             print(fmt_row(r))
             if r["status"] != "active":
                 print(f"    状态 {r['status']}：{r['status_reason']}")
-        os.makedirs(REPORT_DIR, exist_ok=True)
-        path = os.path.join(REPORT_DIR, f"deals-{slug}-{ref.isoformat()}.md")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(store.report_markdown(conn))
+        # 只有跑在本城正式库上才重写当日日报；--db 指到别处（临时库、备份）时不碰正式产物
+        path = ""
+        if os.path.abspath(db) == os.path.abspath(db_path_for(city)):
+            os.makedirs(REPORT_DIR, exist_ok=True)
+            path = os.path.join(REPORT_DIR, f"deals-{slug}-{ref.isoformat()}.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(store.report_markdown(conn))
         print(json.dumps({"city": city, "added": len(rows), "skipped": len(bad),
                           "skipped_detail": bad, "report": path}, ensure_ascii=False))
         return
