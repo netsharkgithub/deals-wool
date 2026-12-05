@@ -10,6 +10,10 @@
   python3 deals.py shot --city 吴忠                 # 把分享页渲成一张长图 PNG
   python3 deals.py status --city 吴忠
   python3 deals.py cities                        # 看有哪些城的库
+  python3 deals.py prune --keep-days 3            # 清掉 reports/ 里超过 3 天的图与页
+  python3 deals.py export --city 吴忠 --out d.json  # 整库导出（两端同步用）
+  python3 deals.py import --city 吴忠 --from d.json --mode replace
+  python3 deals.py caption-gate --items cap.json  # 达人视频文案达标判定
 
 每个城市一套库和种子：data/deals-<slug>.db、seeds/deals_seed_<slug>_<date>.json，
 互不共享基线，"新增/变动"只在同一城市内有意义。
@@ -22,9 +26,11 @@ import glob
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 
 LIMIT_H = 5900  # 客户端单边上限 6000px，留一点余量
@@ -189,21 +195,138 @@ def compact_html(conn: sqlite3.Connection, n: int) -> tuple[str, int, int]:
     return out, len(ids), total
 
 
+def prune_reports(keep_days: int = 3) -> dict:
+    """删掉 reports/ 里超过 keep_days 天的图、页、日报；当天和近几天的一律留着。"""
+    if not os.path.isdir(REPORT_DIR):
+        return {"removed": 0, "kept": 0, "dir": REPORT_DIR}
+    cutoff = time.time() - max(1, keep_days) * 86400
+    removed, kept = [], 0
+    for name in sorted(os.listdir(REPORT_DIR)):
+        p = os.path.join(REPORT_DIR, name)
+        if not os.path.isfile(p) or not name.lower().endswith((".png", ".html", ".md")):
+            continue
+        if os.path.getmtime(p) < cutoff:
+            try:
+                os.remove(p)
+                removed.append(name)
+            except OSError:
+                pass
+        else:
+            kept += 1
+    return {"removed": len(removed), "kept": kept, "dir": REPORT_DIR, "files": removed}
+
+
+DUMP_FORMAT = "deals-wool/1"
+DUMP_TABLES = ("items", "seeds", "seed_items", "runs", "meta")
+
+
+def dump_db(conn, city: str) -> dict:
+    """整库导出成一个 JSON（含 items/seeds/seed_items/runs/meta），给两端同步用。"""
+    tables = {}
+    for t in DUMP_TABLES:
+        tables[t] = [dict(r) for r in conn.execute(f"SELECT * FROM {t}")]
+    return {
+        "format": DUMP_FORMAT,
+        "city": city,
+        "exported_at": store.now_iso(),
+        "tables": tables,
+    }
+
+
+def restore_db(db: str, city: str, data: dict, mode: str = "replace") -> dict:
+    """把导出的 JSON 灌回库。replace=先备份再整库重建；merge=按主键覆盖合并。"""
+    if not str(data.get("format", "")).startswith("deals-wool/"):
+        raise SystemExit("不是 deals-wool 的导出文件（format 不匹配）")
+    tables = data.get("tables") or {}
+    backup = ""
+    if mode == "replace" and os.path.exists(db):
+        backup = db + ".bak-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+        shutil.copyfile(db, backup)
+        for suffix in ("-wal", "-shm"):
+            if os.path.exists(db + suffix):
+                os.remove(db + suffix)
+        os.remove(db)
+    conn = store.connect(db)
+    store.set_city(conn, city)
+    counts = {}
+    for t in DUMP_TABLES:
+        rows = tables.get(t) or []
+        if not rows:
+            counts[t] = 0
+            continue
+        cols = [c["name"] for c in conn.execute(f"PRAGMA table_info({t})")]
+        sql = (f"INSERT OR REPLACE INTO {t} ({','.join(cols)}) "
+               f"VALUES ({','.join('?' * len(cols))})")
+        conn.executemany(sql, [tuple(r.get(c) for c in cols) for r in rows])
+        counts[t] = len(rows)
+    conn.commit()
+    conn.close()
+    return {"db": db, "mode": mode, "backup": backup, "counts": counts}
+
+
+CAPTION_MIN_CHARS = 120
+CAPTION_BAD = ("踩雷", "避雷", "翻车", "差评", "千万别", "坑人", "难吃", "态度差", "别去")
+CAPTION_PRICE = re.compile(r"(¥\s*\d+|\d+(?:\.\d+)?\s*元|半价|\d+(?:\.\d+)?\s*折|立减\s*\d+|买一送一)")
+CAPTION_TERM = re.compile(r"(有效|截至|截止|限时|\d{1,2}\s*月\s*\d{1,2}\s*[日号]|团购|到店|核销|领取|下单|链接|团券)")
+CAPTION_PLACE = re.compile(r"(店|门店|商场|广场|街|路|巷|大厦|中心|万达|华联|新百|宁阳|王府井|步行街|美食城)")
+CAPTION_TAG = re.compile(r"#[^\s#]+")
+
+
+def caption_gate(rec: dict) -> dict:
+    """达人视频文案是否达标入库。返回 {ok, reasons, fields}，判定口径写死在 SKILL.md。"""
+    text = _s_caption(rec.get("caption") or rec.get("text") or "")
+    body = CAPTION_TAG.sub(" ", text)
+    body = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", " ", body)
+    body = re.sub(r"\s+", " ", body).strip()
+    reasons, bad = [], []
+    if len(body) < CAPTION_MIN_CHARS:
+        bad.append(f"正文 {len(body)} 字，不足 {CAPTION_MIN_CHARS} 字")
+    if not CAPTION_PRICE.search(body):
+        bad.append("没有明确价格（几元/几折/立减）")
+    if not CAPTION_PLACE.search(body):
+        bad.append("没有可定位门店或商圈")
+    if not CAPTION_TERM.search(body):
+        bad.append("没有有效期或购买渠道")
+    neg = [w for w in CAPTION_BAD if w in body]
+    if neg:
+        bad.append("文案含负面事实：" + "、".join(neg))
+    if bad:
+        reasons = bad
+    else:
+        prices = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*元", body)]
+        reasons = [f"正文 {len(body)} 字", "含价格", "含门店", "含期限/渠道"]
+        rec["price"] = min(prices) if prices else rec.get("price")
+    return {"ok": not bad, "reasons": reasons, "fields": {"chars": len(body)}}
+
+
+def _s_caption(v) -> str:
+    return "" if v is None else str(v).strip()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["init", "ingest", "validate", "list", "report", "status", "share", "shot", "cities"])
+    ap.add_argument("cmd", choices=["init", "ingest", "validate", "list", "report", "status", "share", "shot",
+                                    "cities", "prune", "export", "import", "caption-gate"])
     ap.add_argument("--city", default=store.DEFAULT_CITY)
     ap.add_argument("--items")
     ap.add_argument("--seed")
     ap.add_argument("--date")
     ap.add_argument("--limit", type=int, default=10)
     ap.add_argument("--db", default=None)
-    ap.add_argument("--png-url", default="")
     ap.add_argument("--compact", type=int, default=0, help="shot 时只渲染前 N 条精选（0=全量）")
+    ap.add_argument("--keep-days", type=int, default=3, help="prune 保留天数（默认 3）")
+    ap.add_argument("--out", default="", help="export 输出文件")
+    ap.add_argument("--from", dest="src", default="", help="import 输入文件")
+    ap.add_argument("--mode", choices=["replace", "merge"], default="replace")
     ns = ap.parse_args()
 
     city = store._city_clean(ns.city)
     slug = store.city_slug(city)
+
+    if ns.cmd == "prune":
+        keep = int(os.environ.get("DEALS_KEEP_DAYS", ns.keep_days))
+        print(json.dumps(prune_reports(keep), ensure_ascii=False))
+        return
 
     if ns.cmd == "cities":
         os.makedirs(DATA_DIR, exist_ok=True)
@@ -223,6 +346,48 @@ def main() -> None:
             })
             c.close()
         print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+
+    if ns.cmd == "export":
+        db_in = ns.db or db_path_for(city)
+        if not os.path.exists(db_in):
+            raise SystemExit(f"没有这个库：{db_in}")
+        conn_in = store.connect(db_in)
+        data = dump_db(conn_in, store.get_city(conn_in))
+        conn_in.close()
+        out = ns.out or os.path.join(REPORT_DIR, f"dump-{slug}-{store.today().isoformat()}.json")
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        sizes = {t: len(data["tables"][t]) for t in DUMP_TABLES}
+        print(json.dumps({"exported": out, "city": data["city"], "counts": sizes}, ensure_ascii=False))
+        return
+
+    if ns.cmd == "import":
+        if not ns.src:
+            raise SystemExit("需要 --from 导出文件")
+        with open(ns.src, encoding="utf-8") as f:
+            data = json.load(f)
+        res = restore_db(ns.db or db_path_for(city), city, data, ns.mode)
+        print(json.dumps(res, ensure_ascii=False))
+        return
+
+    if ns.cmd == "caption-gate":
+        if not ns.items:
+            raise SystemExit("需要 --items 达人视频文案 JSON")
+        recs = load_items(ns.items)
+        passed, failed = [], []
+        for rec in recs:
+            g = caption_gate(rec)
+            row = {"account": rec.get("account", ""), "video_url": rec.get("video_url", ""),
+                   "ok": g["ok"], "reasons": g["reasons"]}
+            if g["ok"]:
+                row["price"] = rec.get("price")
+                passed.append(row)
+            else:
+                failed.append(row)
+        print(json.dumps({"total": len(recs), "passed": len(passed), "failed": len(failed),
+                          "pass": passed, "fail": failed}, ensure_ascii=False, indent=1))
         return
 
     ref = datetime.strptime(ns.date, "%Y-%m-%d").date() if ns.date else store.today()
@@ -276,7 +441,7 @@ def main() -> None:
         if ns.cmd in ("share", "shot"):
             path = os.path.join(REPORT_DIR, f"share-{slug}-{ref.isoformat()}.html")
             with open(path, "w", encoding="utf-8") as f:
-                f.write(store.share_html(conn, png_url=ns.png_url))
+                f.write(store.share_html(conn))
             print("分享页 " + path)
             if ns.cmd == "shot":
                 # 出图时隐掉顶栏按钮，静态图里不该出现可点的东西
@@ -300,6 +465,10 @@ def main() -> None:
                             os.remove(f2)
                     if ns.compact and os.path.exists(src):
                         os.remove(src)
+                # 顺手清掉超期的图/页，跑一次任务就等于做一次清理
+                keep = int(os.environ.get("DEALS_KEEP_DAYS", ns.keep_days))
+                pr = prune_reports(keep)
+                print(f"清理 reports/ 保留 {keep} 天：删 {pr['removed']} 个，留 {pr['kept']} 个")
             return
         path = os.path.join(REPORT_DIR, f"deals-{slug}-{ref.isoformat()}.md")
         text = store.report_markdown(conn)

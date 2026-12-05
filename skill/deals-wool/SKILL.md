@@ -59,12 +59,19 @@ deals.py list --city 吴忠 --limit 10         # 只看今日有效清单
 deals.py validate --city 吴忠                # 重判有效期
 deals.py report --city 吴忠                  # 出 Markdown 日报
 deals.py share --city 吴忠                   # 出手机可看的分享页 HTML
+deals.py shot --city 吴忠 --compact 12       # 出长图（默认出图后顺手清超期图片）
 deals.py status --city 吴忠                  # 库概况
 deals.py cities                              # 各城库一览
+deals.py prune --keep-days 3                 # 只清 reports/：图、页、日报保留 3 天
+deals.py export --city 吴忠 --out d.json     # 整库导出（两端同步用）
+deals.py import --city 吴忠 --from d.json --mode replace   # 整库灌回（会先备份 .bak）
+deals.py caption-gate --items caps.json      # 达人视频文案达标判定
 ```
 
 - `--city` 缺省为银川；`--db` 可强制指定库里，`DEALS_DB` 环境变量优先级最高。
-- 产物带 slug：`reports/deals-<slug>-YYYY-MM-DD.md`、`reports/share-<slug>-YYYY-MM-DD.html`。
+- 产物带 slug：`reports/deals-<slug>-YYYY-MM-DD.md`、`reports/share-<slug>-YYYY-MM-DD.html`、`reports/share-<slug>-YYYY-MM-DD.png`。
+- **图片清理**：`shot` 成功出图后会按 `--keep-days`（默认 3，可用 `DEALS_KEEP_DAYS` 覆盖）清掉 `reports/` 里超期的 `.png/.html/.md`，也就是每天跑一次任务等于每天清一次；只想清不清库就跑 `prune`。
+- `share` 已无 `--png-url` 参数（历史死参数，传了也没用，已删）。
 
 ## 条目字段
 
@@ -111,7 +118,22 @@ deals.py cities                              # 各城库一览
 
 - `local_life_search_places`：POI 名称→`poi_name`，地址→`address`，团购套餐名→`product`，到手价→`price`，页面折扣/共省→`discount`/`saving`，“使用与服务说明”整段→`conditions`；其中“最早 X 月 X 日可用”写进 `valid_from`，“购买后 N 天内可用”写进 `purchase_window_days`。
 - 分品类搜，别只搜一个词：美食/拉面/快餐、生鲜肉蛋、商超、理发美甲、洗车、亲子、洗浴、景区。每类 5 家上下，够做对比即可。
-- `video_search`：找本地推广达人当天/近日的探店视频，`extract_video` 取 ASR 转成文案；到店名、套餐内容、价格三样齐全才算“达标”，记进 `note` 并在回答里单列一段文案。
+- `video_search`：找本地推广达人当天/近日的探店视频，`extract_video` 取 ASR 转成文案；按下面「达人视频转文案」的达标口径判定，达标的才入库。
+
+## 达人视频转文案（达标才收）
+
+推广达人当天的探店视频是一条独立信源：视频里有门店、有实拍、有价格口播，比团购页更能看出“实际给多少”。做法是**先取文案、再过闸、达标的才入库**，不达标的一条不留。
+
+1. **找达人视频**：`video_search` 按城市 + 品类搜当日/近 3 日的探店视频（如「银川 探店 团购」「银川 新店开业 1元」），记录账号名、视频链接、标题、发布日期。只取本地生活类账号，泛娱乐、纯口播卖货、外地探店一律跳过。
+2. **取文案**：`extract_video` 拿 ASR 文案（有字幕优先用字幕）。文案原样保存，不要自己改写、不要补没说的价格。
+3. **过闸**：把当轮文案写成 `{"items":[{"account","video_url","caption","city"}]}`，跑 `deals.py caption-gate --items caps.json`。闸门口径（脚本里写死，改口径就改脚本，别口头放宽）：
+   - 正文（去掉话题标签与表情）≥ 120 字 —— 太短的只是喊口号，没有可用信息；
+   - 含明确价格：`¥x` / `x元` / `x折` / `立减` / `买一送一` 任一；
+   - 含可定位门店或商圈：出现「店/门店/商场/广场/街/路/巷/大厦/中心」或本地商圈名；
+   - 含有效期或购买渠道：「有效/截至/限时/x月x日/团购/到店/核销/领取/下单」任一；
+   - 文案含明确负面事实（踩雷/避雷/翻车/差评/坑人/难吃/态度差/千万别/别去）→ 直接不达标，并按负面剔除规则处理。
+4. **入库**：达标的按字段落库——`poi_name` 取门店名、`product` 取文案里的套餐名、`price` 取文案最低到手价（闸门回填）、`valid_to` 取口播的截止日、`note` 写「达人 @账号 视频：链接」+ 口播里的实物细节（份量、限单、限时段）、`category` 按品类填。同店同套餐已经在团购页出现过的，只补 `note` 里的达人佐证，不重复建条目。
+5. **回复**：达人来源的条目在正文里点明「达人口播」，价格与团购页不一致时以团购页/结算页为准，并说明差异。不达标的不提，用户问起才说不达标的原因。
 
 ## 回复规范
 
@@ -132,4 +154,6 @@ deals.py cities                              # 各城库一览
 - 种子按城、按周重写（`seeds/deals_seed_<slug>_YYYY-MM-DD.json`，`init` 取该城最新一个），否则“新增”会一直重复出现。
 - 这个技能和同仓 MCP 版（项目根的 `server.py`／`store.py`）共用同一套 `store.py` 逻辑与表结构，改字段或判定规则时两边同步；MCP 侧同样按城市选库（`data/deals-<slug>.db`），工具参数可传 `city`。
 - 代码只改仓（`E:\Github\本地薅羊毛MCP` 或云端仓副本），改完 `git push`，再跑 `tools/sync-to-deploy`（Windows `.ps1`／Linux `.sh`）覆盖运行目录；库和 `reports/` 不进仓、不参与同步。
+- **提交只从电脑端做**：`commit` + `push` 一律在本机仓执行（云端没有推送凭据），云主机只 `git pull --ff-only` 跟随。云端工作区有本地改动就先 `git checkout --` 丢掉再 pull，别在云端提交。
+- **两端数据同步（不入仓、不入远端）**：以云端为准。云端 `deals.py export --city 银川 --out dump.json` → 传到本机 → 本机 `deals.py import --city 银川 --from dump.json --mode replace`（先自动备份成 `.bak-时间戳`）。跑到 `status` 显示两端 items/active 数字一致再算完；要反向补也可以用同一对命令，别手改 db。
 

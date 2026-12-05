@@ -624,7 +624,7 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "-", text.encode("ascii", "ignore").decode())[:24].strip("-") or "deal"
 
 
-def share_html(conn: sqlite3.Connection, png_url: str = "", note: str = "") -> str:
+def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     city = get_city(conn)
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='active' ORDER BY rank ASC, price ASC")]
