@@ -130,6 +130,13 @@ CREATE TABLE IF NOT EXISTS runs (
     pending_count INTEGER,
     blocked_count INTEGER
 );
+CREATE TABLE IF NOT EXISTS price_history (
+    item_id TEXT,
+    seen_at TEXT,
+    price REAL,
+    content_hash TEXT,
+    PRIMARY KEY (item_id, seen_at)
+);
 """
 
 RANK_LABELS = {0: "new", 1: "changed", 2: "unchanged"}
@@ -259,6 +266,14 @@ def _upsert(conn: sqlite3.Connection, item: dict, rank: int, ref_day: date) -> N
             status, reason, chash, rank, ts, ts,
         ),
     )
+    # 每次见到就记一行价，攒成价格流水，后面才能判"真便宜"还是"原价虚高"
+    # 时间戳带微秒：同一秒内连跑两次（测试、补抓）也不会把上一行覆盖掉
+    if item.get("price") is not None:
+        conn.execute(
+            "INSERT OR REPLACE INTO price_history (item_id, seen_at, price, content_hash)"
+            " VALUES (?,?,?,?)",
+            (iid, datetime.now(TZ).isoformat(timespec="microseconds"), item.get("price"), chash),
+        )
 
 
 def seed(conn: sqlite3.Connection, items: list[dict], label: str = "") -> dict:
@@ -339,6 +354,7 @@ def ingest(conn: sqlite3.Connection, items: list[dict], ref_day: date | None = N
 
     key = lambda r: (r["rank"], r["price"] if r["price"] is not None else 1e9)
     new.sort(key=key); changed.sort(key=key); unchanged.sort(key=key)
+    attach_price_stats(conn, new + changed + unchanged)
 
     run_id = "run-" + datetime.now(TZ).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     conn.execute(
@@ -386,11 +402,76 @@ def validate_all(conn: sqlite3.Connection, ref_day: date | None = None) -> dict:
     return out
 
 
+HISTORY_DAYS = 30
+
+
+def price_stats(conn: sqlite3.Connection, days: int = HISTORY_DAYS) -> dict:
+    """按 price_history 算每个条目的：近 N 天最低、记录条数、相对 7 天前的涨跌。
+
+    记录不足 3 条不判"历史最低"——只抓过一两次就喊最低，等于骗人。
+    """
+    now = datetime.now(TZ).replace(microsecond=0)
+    cut_n = (now - timedelta(days=days)).isoformat()
+    cut_7 = (now - timedelta(days=7)).isoformat()
+    recs: dict[str, list[tuple[str, float]]] = {}
+    for r in conn.execute(
+            "SELECT item_id, seen_at, price FROM price_history"
+            " WHERE price IS NOT NULL ORDER BY item_id, seen_at"):
+        recs.setdefault(r["item_id"], []).append((r["seen_at"], r["price"]))
+    out = {}
+    for iid, rows in recs.items():
+        win = [p for t, p in rows if t >= cut_n] or [p for _, p in rows]
+        low = min(win)
+        cur = rows[-1][1]
+        prev = None
+        for t, p in rows:
+            if t <= cut_7:
+                prev = p
+        delta = None if prev is None else round(cur - prev, 2)
+        out[iid] = {
+            "n": len(rows),
+            "low": low,
+            "cur": cur,
+            "delta": delta,
+            "is_low": len(rows) >= 3 and cur <= low + 1e-9,
+            "is_up": delta is not None and delta > 0.01,
+            "is_down": delta is not None and delta < -0.01,
+        }
+    return out
+
+
+def attach_price_stats(conn: sqlite3.Connection, rows: list[dict], days: int = HISTORY_DAYS) -> list[dict]:
+    """把价格流水结论挂到条目上，页面和日报都用这几个字段。"""
+    stats = price_stats(conn, days)
+    for r in rows:
+        s = stats.get(r.get("id")) or {}
+        r["hist_n"] = s.get("n", 0)
+        r["hist_low"] = s.get("low")
+        r["hist_delta"] = s.get("delta")
+        r["hist_is_low"] = bool(s.get("is_low"))
+        r["hist_is_up"] = bool(s.get("is_up"))
+    return rows
+
+
+def price_note(r: dict, days: int = HISTORY_DAYS) -> str:
+    """一句话的价格结论，没结论就回空串。"""
+    if not r.get("hist_n"):
+        return ""
+    if r.get("hist_is_up") and r.get("hist_delta") is not None:
+        return f"较上周涨 {r['hist_delta']:g} 元"
+    if r.get("hist_is_low"):
+        return f"近 {days} 天最低"
+    if r.get("hist_delta") is not None and r["hist_delta"] < -0.01:
+        return f"较上周降 {abs(r['hist_delta']):g} 元"
+    return ""
+
+
 def list_active(conn: sqlite3.Connection, limit: int = 50, include_pending: bool = False) -> dict:
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='active' ORDER BY rank ASC, price ASC LIMIT ?", (limit,))]
     for r in rows:
         r.setdefault("rank_label", RANK_LABELS.get(r.get("rank"), ""))
+    attach_price_stats(conn, rows)
     out = {"count": len(rows), "items": rows}
     if include_pending:
         out["pending"] = [dict(r) for r in conn.execute(
@@ -418,6 +499,7 @@ def is_bait(row: dict, city: str = "") -> bool:
 def report_markdown(conn: sqlite3.Connection) -> str:
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='active' ORDER BY rank ASC, price ASC")]
+    attach_price_stats(conn, rows)
     pend = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
     blk = [dict(r) for r in conn.execute(
@@ -431,6 +513,8 @@ def report_markdown(conn: sqlite3.Connection) -> str:
         lines += [f"## {title}（{len(group)} 条）", ""]
         for r in group:
             price = f"{r['price']:g} 元" if r["price"] is not None else "—"
+            pnote = price_note(r)
+            price += f"（{pnote}）" if pnote else ""
             extra = f"，{r['discount']}" if r["discount"] else ""
             bait = "【引流价】" if is_bait(r, get_city(conn)) else ""
             lines.append(f"- {bait}**{r['poi_name']}**｜{r['product']}｜{price}{extra}｜{r['address']}")
@@ -481,6 +565,8 @@ h2.hot{color:var(--hot)}
 .hint{color:var(--hint);font-size:12.5px;margin:-4px 0 12px}
 .deal.hot{border-color:var(--hotline);background:linear-gradient(180deg,var(--hotbg1),var(--hotbg2))}
 .deal.hot .price{color:var(--hot)}
+.tag.low{color:var(--accent);border-color:var(--accent)}
+.tag.up{color:var(--warn);border-color:var(--warn)}
 """
 
 SHOT_JS = """<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
@@ -597,6 +683,7 @@ function shotOverlay(url){
   var sb=document.getElementById('shotbtn');if(sb){sb.textContent='存长图';sb.className='';}
 }
 </script>"""
+
 THEME_JS = """<script>
 (function(){try{var t=localStorage.getItem('deals-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;}catch(e){}
 function cur(){var t2=document.documentElement.dataset.theme;
@@ -608,6 +695,7 @@ document.addEventListener('DOMContentLoaded',label);
 try{matchMedia('(prefers-color-scheme: light)').addEventListener('change',label);}catch(e){}
 })();
 </script>"""
+
 COPY_JS = """<script>
 function copyAll(){
   var t=document.getElementById('copytext').textContent, b=document.getElementById('cpbtn');
@@ -626,6 +714,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     city = get_city(conn)
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='active' ORDER BY rank ASC, price ASC")]
+    attach_price_stats(conn, rows)
     pend = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
     blk = [dict(r) for r in conn.execute("SELECT * FROM items WHERE status='blocked' ORDER BY price ASC")]
@@ -650,6 +739,10 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         disc = f"<span class=\"tag\">{html.escape(r['discount'])}</span>" if r["discount"] else ""
         if is_bait(r, city):
             disc += "<span class=\"tag\">引流价</span>"
+        pnote = price_note(r)
+        if pnote:
+            cls = "up" if r.get("hist_is_up") else "low"
+            disc += f"<span class=\"tag {cls}\">{html.escape(pnote)}</span>"
         neg = f"<div class=\"warn\">提醒：{html.escape(r['negative'])}</div>" if r["negative"] else ""
         share = r["share_url"] or ("https://www.douyin.com/search/" + quote(r["poi_name"]))
         kind = "团购页" if r["share_url"] else "抖音搜索"
@@ -661,7 +754,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
             f"<div class=\"meta\">{html.escape(r['product'])} · {html.escape(r['address'] or '')}</div>"
             f"<div class=\"meta\">{html.escape(r['conditions'] or '')}</div>{neg}{link}</div>"
         )
-        copy_lines.append(f"{r['poi_name']}｜{r['product']}｜{price}{(' ' + r['discount']) if r['discount'] else ''}｜{r['address'] or ''}")
+        copy_lines.append(f"{r['poi_name']}｜{r['product']}｜{price}{(' ' + r['discount']) if r['discount'] else ''}{('（' + pnote + '）') if pnote else ''}｜{r['address'] or ''}")
         if r["negative"]:
             copy_lines.append(f"　提醒：{r['negative']}")
         copy_lines.append("")

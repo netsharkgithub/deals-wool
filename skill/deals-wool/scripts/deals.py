@@ -71,6 +71,9 @@ def latest_seed(city: str) -> str:
 
 def fmt_row(r: dict) -> str:
     price = f"{r['price']:g}元" if r["price"] is not None else "—"
+    pnote = store.price_note(r)
+    if pnote:
+        price += f"（{pnote}）"
     disc = f" {r['discount']}" if r["discount"] else ""
     tag = {"new": "新增", "changed": "变动", "changed_up": "涨价",
            "unchanged": "既定", "cold": "基线"}.get(r["rank_label"], "")
@@ -217,14 +220,17 @@ def prune_reports(keep_days: int = 3) -> dict:
 
 
 DUMP_FORMAT = "deals-wool/1"
-DUMP_TABLES = ("items", "seeds", "seed_items", "runs", "meta")
+DUMP_TABLES = ("items", "seeds", "seed_items", "runs", "meta", "price_history")
 
 
 def dump_db(conn, city: str) -> dict:
-    """整库导出成一个 JSON（含 items/seeds/seed_items/runs/meta），给两端同步用。"""
+    """整库导出成一个 JSON（含 items/seeds/seed_items/runs/meta/price_history），给两端同步用。"""
     tables = {}
     for t in DUMP_TABLES:
-        tables[t] = [dict(r) for r in conn.execute(f"SELECT * FROM {t}")]
+        try:
+            tables[t] = [dict(r) for r in conn.execute(f"SELECT * FROM {t}")]
+        except Exception:
+            tables[t] = []
     return {
         "format": DUMP_FORMAT,
         "city": city,
