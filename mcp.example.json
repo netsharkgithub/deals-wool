@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "deals-wool": {
+      "command": "{{PY}}",
+      "args": [
+        "{{SERVER}}",
+        "--city",
+        "{{CITY}}"
+      ]
+    }
+  }
+}

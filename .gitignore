@@ -3,6 +3,12 @@ __pycache__/
 *.py[cod]
 *.log
 
+# 本机虚拟环境（两端各自建，版本锁定在 requirements.txt）
+.venv/
+
+# 本机 MCP 配置（绝对路径按平台生成，模板见 mcp.example.json）
+mcp.json
+
 # 长图/分享页产物（含“距你 xxx 米”等定位信息，且体积大）
 reports/
 **/reports/

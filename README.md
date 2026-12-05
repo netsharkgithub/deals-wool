@@ -22,11 +22,13 @@ E:\Project\本地薅羊毛MCP\
 ├── server.py         MCP stdio 服务（JSON-RPC 2.0，五工具）
 ├── store.py          种子 / 差异排序 / 有效期判定 / 负面剔除 / SQLite
 ├── daily.py          每日跑批 CLI
-├── mcp.json          MCP 客户端配置（已改成 Windows 绝对路径）
+├── mcp.example.json  MCP 配置模板（真 mcp.json 由 tools/make_config.py 生成）
 ├── seed\             各城基线种子
 ├── data\             deals-<slug>.db（银川、吴忠等）
 ├── reports\          每日 Markdown 日报（跑起来后生成）
 ├── tests\selfcheck.py
+├── requirements.txt  依赖锁（Pillow 13.0.0，两端一致）
+├── tools\            make_config.py / sync-to-deploy.ps1 / sync-to-deploy.sh
 └── skill\deals-wool\ 技能版（分享页 + 长图）
     ├── SKILL.md
     ├── scripts\      deals.py、store.py
@@ -36,20 +38,36 @@ E:\Project\本地薅羊毛MCP\
 
 `data\` 下是 MCP 版自己的库，`skill\deals-wool\data\` 下是技能版的库，两边独立，别混用。
 
-## 跑起来要 Python 3.9+
+## 环境：两端用同一套虚拟环境（关键）
+
+`.venv` 不进仓，两端各建一份，但**依赖版本锁定在 `requirements.txt`（Pillow 13.0.0）**，所以出图、裁边、主题表现一致。系统 Python 版本允许不同（本机 3.13.9、云主机 3.12.11），MCP 版零第三方依赖，只有技能版长图用 Pillow。
+
+建环境（各端各跑一次）：
 
 ```powershell
-& 'D:\BuildTools\Python313\python.exe' --version   # 3.13（本机 py -3 的默认）
+# Windows 本机
+cd E:\Project\本地薅羊毛MCP
+& 'D:\BuildTools\Python313\python.exe' -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-本机已装：Python 3.13（`D:\BuildTools\Python313\python.exe`）、Pillow 13、Chrome `D:\Program\Chrome\chrome.exe`、Playwright 版 Chromium、EdgeCore。MCP 版零第三方依赖。
+```bash
+# Linux 云主机
+cd /home/user/Doubao/chats/38458421860230658/deals-mcp
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+之后一切命令都用 `.venv` 里的解释器：Windows `.venv\Scripts\python.exe`、Linux `.venv/bin/python`。不要用系统 `python`／`python3`，否则 Pillow 版本一变，同一份页面渲出的长图和宽度就可能不同。
+
+本机另需浏览器出图：Chrome `D:\Program\Chrome\chrome.exe`（自动探测，`DEALS_CHROME` 可强制指定）、Playwright 版 Chromium、EdgeCore 任选其一。云端用 `chromium`。
 
 技能版 `shot` 会自动找浏览器（`DEALS_CHROME` 环境变量可强制指定路径），裁底部空白靠 Pillow。
 
 ## 常用命令
 
 ```powershell
-$py = 'D:\BuildTools\Python313\python.exe'
+$py = 'E:\Project\本地薅羊毛MCP\.venv\Scripts\python.exe'
 cd E:\Project\本地薅羊毛MCP
 
 # 自检（种子 → 当日比对 → 过期剔除 + MCP 握手）
@@ -66,7 +84,7 @@ cd E:\Project\本地薅羊毛MCP
 技能版（分享页 + 长图）：
 
 ```powershell
-$py = 'D:\BuildTools\Python313\python.exe'
+$py = 'E:\Project\本地薅羊毛MCP\.venv\Scripts\python.exe'
 cd E:\Project\本地薅羊毛MCP\skill\deals-wool\scripts
 
 & $py deals.py cities
@@ -78,8 +96,20 @@ cd E:\Project\本地薅羊毛MCP\skill\deals-wool\scripts
 
 ## 接进 MCP 客户端
 
-把 `mcp.json` 里的 `mcpServers` 段整段拷进客户端配置。`command` 用 `python` 而不是 `python3`（Windows 上通常只有 `python` 这个名字）；如果本机是 py 启动器，改成 `py` 也行。
+`mcp.json` 不进仓（两端绝对路径不同），由脚本按本机生成：
+
+```powershell
+& 'E:\Project\本地薅羊毛MCP\.venv\Scripts\python.exe' tools\make_config.py --root E:\Project\本地薅羊毛MCP
+```
+
+```bash
+/home/user/Doubao/chats/38458421860230658/deals-mcp/.venv/bin/python tools/make_config.py
+```
+
+生成的 `command` 就是本机 `.venv` 解释器，`args` 是本机 `server.py` 绝对路径 + `--city`。换城市用 `--city 吴忠`；`mcp.example.json` 是模板，仅作对照。
 
 ## 与云主机的关系
 
-云主机那套继续在跑每日 8 点的定时任务，本机这套是另一份独立副本：库各自演进，互不同步。要从云主机同步最新条目，把它的 `data\deals-<slug>.db` 覆盖过来即可。
+云主机那套继续跑每日 8 点的定时任务。两端**代码同源**（同一个 GitHub 仓），**数据各自独立**（`data\*.db` 与 `reports\` 不进仓，公开仓不能带"距你 xxx 米"这类定位备注）。
+
+代码改动方向：任一端改完 `git push`，另一端 `git pull` 后跑一次 `tools/sync-to-deploy`（Windows `.ps1`／Linux `.sh`）刷新运行目录。库要合并是另一件事，得按 id 取并集，暂未做。
