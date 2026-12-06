@@ -76,10 +76,11 @@ def fmt_row(r: dict) -> str:
     if pnote:
         price += f"（{pnote}）"
     disc = f" {r['discount']}" if r["discount"] else ""
-    tag = {"new": "新增", "changed": "变动", "changed_up": "涨价",
-           "unchanged": "既定", "cold": "基线"}.get(r.get("rank_label", ""), "")
+    tag = {"new": "新增", "changed": "变动", "changed_up": "涨价", "changed_down": "降价",
+           "changed_same": "内容更新", "unchanged": "既定", "cold": "基线"}.get(r.get("rank_label", ""), "")
     extra = "".join(f"〔{x}〕" for x in (store.presence_note(r), store.expiry_note(r)) if x)
-    return f"[{tag}] {r['poi_name']}{extra}｜{r['product']}｜{price}{disc}｜{r['address']}"
+    delta = f"｜{r['delta']}" if r.get("delta") and r.get("rank") == 1 else ""
+    return f"[{tag}] {r['poi_name']}{extra}｜{r['product']}｜{price}{disc}｜{r['address']}{delta}"
 
 
 def find_chrome() -> str | None:
@@ -168,8 +169,8 @@ def compact_html(conn: sqlite3.Connection, n: int) -> tuple[str, int, int]:
     for r in bait[:4]:
         if r["id"] not in seen:
             picks.append(r); seen.add(r["id"])
-    # 今日新增优先，其次变价、常驻
-    for rank in (0, 1, 2):
+    # 变动的排最前（涨/跌/内容更新是每日看点，得让标记露脸），其次今日新增、常驻
+    for rank in (1, 0, 2):
         if len(picks) >= n:
             break
         for r in conn.execute(

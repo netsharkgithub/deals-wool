@@ -38,6 +38,12 @@ if not md or not os.path.exists(DB):
 tmpdir = tempfile.mkdtemp()
 tmpdb = os.path.join(tmpdir, "t.db")
 shutil.copy2(DB, tmpdb)
+# 这里只验证"补录"本身：先把正式库里的正史价（source=ingest）清空，
+# 否则"全部标 backfill""不参与累计最低价"两条会被库里已有数据带崩。
+_c = sqlite3.connect(tmpdb)
+_c.execute("DELETE FROM price_history")
+_c.commit()
+_c.close()
 
 r = subprocess.run([PY, SCRIPT, "--db", tmpdb, "--city", "银川",
                     "--reports", REPORTS, "--write"],

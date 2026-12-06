@@ -488,14 +488,18 @@ def ingest(conn: sqlite3.Connection, items: list[dict], ref_day: date | None = N
                 rank, label, delta = 0, "new", "种子中没有，本次新出现"
         elif old["content_hash"] != chash:
             rank, label = 1, "changed"
-            bits = []
-            if old["price"] is not None and it.get("price") is not None and old["price"] != it.get("price"):
-                bits.append(f"价格 {old['price']} → {it.get('price')}")
-            if not bits:
-                bits.append("套餐/条件/评价有更新")
-            delta = "；".join(bits)
-            if it.get("price") is not None and old["price"] is not None and it["price"] > old["price"]:
-                label = "changed_up"
+            oldp, newp = old["price"], it.get("price")
+            if oldp is not None and newp is not None and abs(float(newp) - float(oldp)) >= 0.01:
+                step = float(newp) - float(oldp)
+                if step > 0:
+                    label = "changed_up"
+                    delta = f"价格 {oldp:g} → {newp:g}，涨 {step:.2f} 元"
+                else:
+                    label = "changed_down"
+                    delta = f"价格 {oldp:g} → {newp:g}，降 {abs(step):.2f} 元"
+            else:
+                label = "changed_same"
+                delta = "价格未变，套餐/条件/评价有更新"
         else:
             rank, label, delta = 2, "unchanged", "与种子一致"
 
@@ -632,6 +636,48 @@ def price_note(r: dict, days: int = HISTORY_DAYS) -> str:
     return ""
 
 
+def attach_prev_price(conn: sqlite3.Connection, rows: list[dict],
+                      ref_day: date | None = None) -> list[dict]:
+    """挂"上一轮"价格：取比今天更早的最近一条价格记录；查不到就退回基线价。
+
+    目的是给日报一个能看懂的涨跌标记——今天价 vs 上次价，不再只写"有变动"。
+    """
+    ref = (ref_day or today()).isoformat()
+    for r in rows:
+        prev = conn.execute(
+            "SELECT price FROM price_history WHERE item_id=? AND substr(seen_at,1,10) < ? "
+            "ORDER BY seen_at DESC LIMIT 1", (r["id"], ref)).fetchone()
+        pp = prev["price"] if prev else None
+        if pp is None:
+            seedp = conn.execute(
+                "SELECT price FROM seed_items WHERE item_id=? ORDER BY rowid DESC LIMIT 1",
+                (r["id"],)).fetchone()
+            pp = seedp["price"] if seedp else None
+        r["prev_price"] = pp
+        cur = r.get("price")
+        if pp is None or cur is None:
+            r["change_dir"], r["change_delta"] = "", None
+        elif abs(float(cur) - float(pp)) < 0.01:
+            r["change_dir"], r["change_delta"] = "same", 0.0
+        else:
+            r["change_delta"] = round(float(cur) - float(pp), 2)
+            r["change_dir"] = "up" if r["change_delta"] > 0 else "down"
+    return rows
+
+
+def change_tag(r: dict) -> str:
+    """涨跌/持平的短标记，供日报与页面共用。"""
+    d = r.get("change_dir") or ""
+    pp, cur = r.get("prev_price"), r.get("price")
+    if d == "up" and pp is not None and cur is not None:
+        return f"↑ 涨 {r['change_delta']:g} 元（{pp:g} → {cur:g}）"
+    if d == "down" and pp is not None and cur is not None:
+        return f"↓ 降 {abs(r['change_delta']):g} 元（{pp:g} → {cur:g}）"
+    if d == "same" and r.get("rank") == 1:
+        return "＝ 价格没动（套餐/条件有更新）"
+    return ""
+
+
 EXPIRY_SOON_DAYS = 3
 
 
@@ -753,6 +799,7 @@ def report_markdown(conn: sqlite3.Connection) -> str:
     attach_price_stats(conn, rows)
     attach_expiry(rows)
     attach_presence(conn, rows)
+    attach_prev_price(conn, rows)
     urgent = [r for r in rows if r.get("days_left") is not None and 0 <= r["days_left"] <= EXPIRY_SOON_DAYS]
     urgent.sort(key=lambda r: (r["days_left"], r["price"] if r["price"] is not None else 1e9))
     urgent_ids = {r["id"] for r in urgent}
@@ -770,7 +817,7 @@ def report_markdown(conn: sqlite3.Connection) -> str:
             lines.append(f"- **{r['poi_name']}**｜{r['product']}｜{price}｜{expiry_note(r)}"
                          f"（截止 {r['valid_to'] or '未标注'}）")
         lines.append("")
-    for title, rank in [("今日新增", 0), ("有变动（价格/套餐）", 1), ("与种子一致", 2)]:
+    for title, rank in [("今日新增", 0), ("有变动（价格/内容）", 1), ("与种子一致", 2)]:
         group = [r for r in rows if r["rank"] == rank]
         if not group:
             continue
@@ -783,6 +830,9 @@ def report_markdown(conn: sqlite3.Connection) -> str:
             bait = "【引流价】" if is_bait(r, get_city(conn)) else ""
             pn = f"（{presence_note(r)}）" if presence_note(r) else ""
             lines.append(f"- {bait}**{r['poi_name']}**{pn}｜{r['product']}｜{price}{extra}｜{r['address']}")
+            ct = change_tag(r)
+            if ct:
+                lines.append(f"  - 变动：{ct}")
             en = expiry_note(r)
             if en:
                 lines.append(f"  - 截止：{r['valid_to'] or ''}（{en}）")
@@ -985,6 +1035,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     attach_price_stats(conn, rows)
     attach_expiry(rows)
     attach_presence(conn, rows)
+    attach_prev_price(conn, rows)
     pend = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
     blk = [dict(r) for r in conn.execute("SELECT * FROM items WHERE status='blocked' ORDER BY price ASC")]
@@ -995,7 +1046,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     bait = sorted([r for r in rows if r["id"] not in urgent_ids and is_bait(r, city)],
                   key=lambda r: (r["price"] if r["price"] is not None else 1e9))
     rest = [r for r in rows if r["id"] not in urgent_ids and not is_bait(r, city)]
-    groups = {0: "今日新增", 1: "价格/套餐有变动", 2: "持续在售"}
+    groups = {0: "今日新增", 1: "价格/内容有变动", 2: "持续在售"}
     sub_note = note or (f"有效 {len(rows)} 条（含引流价 {len(bait)} 条·快到期 {len(urgent)} 条）"
                         f"· 未生效 {len(pend)} 条 · 负面剔除 {len(blk)} 条")
     parts = [
@@ -1020,6 +1071,10 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         pn = presence_note(r)
         if pn:
             disc += f"<span class=\"tag\">{html.escape(pn)}</span>"
+        ct = change_tag(r)
+        if ct:
+            ccls = "up" if r.get("change_dir") == "up" else ("low" if r.get("change_dir") == "down" else "")
+            disc += f"<span class=\"tag {ccls}\">{html.escape(ct)}</span>"
         en = expiry_note(r)
         if en:
             disc += f"<span class=\"tag up\">{html.escape(en)}</span>"
@@ -1034,7 +1089,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
             f"<div class=\"meta\">{html.escape(r['product'])} · {html.escape(r['address'] or '')}</div>"
             f"<div class=\"meta\">{html.escape(r['conditions'] or '')}</div>{neg}{link}</div>"
         )
-        copy_lines.append(f"{r['poi_name']}｜{r['product']}｜{price}{(' ' + r['discount']) if r['discount'] else ''}{('（' + pnote + '）') if pnote else ''}｜{r['address'] or ''}")
+        copy_lines.append(f"{r['poi_name']}｜{r['product']}｜{price}{(' ' + r['discount']) if r['discount'] else ''}{('（' + pnote + '）') if pnote else ''}{('｜' + ct) if ct else ''}｜{r['address'] or ''}")
         if pn:
             copy_lines.append(f"　{pn}")
         if en:

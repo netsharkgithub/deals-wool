@@ -78,7 +78,7 @@ def main():
           sorted([i["price"] for i in r2["items"] if i["rank"] == 0]))
 
     # 5. 变动明细
-    changed = [i for i in r2["items"] if i["rank_label"] == "changed"][0]
+    changed = [i for i in r2["items"] if str(i["rank_label"]).startswith("changed")][0]
     check("变动记录价格差", "26.9" in changed["delta"] and "24.9" in changed["delta"], changed["delta"])
 
     # 6. 再跑一次同样的当日数据 → 仍按“与种子比”判定，证明 ingest 不覆盖种子
