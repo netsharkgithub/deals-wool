@@ -223,7 +223,8 @@ def prune_reports(keep_days: int = 3) -> dict:
 
 
 DUMP_FORMAT = "deals-wool/1"
-DUMP_TABLES = ("items", "seeds", "seed_items", "runs", "meta", "price_history", "presence")
+DUMP_TABLES = ("items", "seeds", "seed_items", "runs", "meta", "price_history", "presence",
+               "change_log")
 
 
 def dump_db(conn, city: str) -> dict:

@@ -270,6 +270,14 @@ CREATE TABLE IF NOT EXISTS presence (
     day TEXT,
     PRIMARY KEY (item_id, day)
 );
+CREATE TABLE IF NOT EXISTS change_log (
+    item_id TEXT,
+    seen_at TEXT,
+    field TEXT,
+    old_val TEXT,
+    new_val TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_change_log_item ON change_log(item_id, seen_at);
 """
 
 RANK_LABELS = {0: "new", 1: "changed", 2: "unchanged"}
@@ -398,6 +406,9 @@ def _upsert(conn: sqlite3.Connection, item: dict, rank: int, ref_day: date) -> N
             status, reason = "blocked", f"负面反馈：{neg}"
     chash = content_hash_of(item)
     ts = now_iso()
+    # 覆盖前先把旧行留下来，才能记下"原文 → 改后文"的逐字段差异
+    prev = conn.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
+    prev = dict(prev) if prev else {}
     conn.execute(
         """INSERT INTO items (id, city, category, poi_name, address, product, price,
              origin_price, discount, saving, conditions, valid_from, valid_to,
@@ -437,6 +448,40 @@ def _upsert(conn: sqlite3.Connection, item: dict, rank: int, ref_day: date) -> N
     # 每见到一次就落一天的"在榜"痕迹（同一天重复跑只算一天），用来算在榜天数和"新上榜"
     conn.execute("INSERT OR IGNORE INTO presence (item_id, day) VALUES (?,?)",
                  (iid, ref_day.isoformat()))
+    _log_changes(conn, iid, prev, item, ts)
+
+
+TRACK_FIELDS = ("address", "product", "price", "origin_price", "discount",
+                "conditions", "valid_from", "valid_to", "note", "negative", "review_score")
+FIELD_LABELS = {
+    "address": "地址", "product": "标题", "price": "到手价", "origin_price": "划线原价",
+    "discount": "折扣", "conditions": "条件", "valid_from": "开始日", "valid_to": "截止日",
+    "note": "备注", "negative": "差评提醒", "review_score": "评分",
+}
+
+
+def _norm_val(v) -> str:
+    """把字段值归一化成可比较的字符串：None 当空、数字去尾零、文本去首尾空白。"""
+    if v is None:
+        return ""
+    if isinstance(v, float):
+        return f"{v:.4f}".rstrip("0").rstrip(".")
+    return str(v).strip()
+
+
+def _log_changes(conn: sqlite3.Connection, iid: str, prev: dict, item: dict, ts: str) -> None:
+    """逐字段比对新旧内容，有差异就落一条变更流水（原文、改后文都留着）。"""
+    if not prev:
+        return
+    for f in TRACK_FIELDS:
+        old = _norm_val(prev.get(f))
+        new = _norm_val(item.get(f))
+        if old == new:
+            continue
+        conn.execute(
+            "INSERT INTO change_log (item_id, seen_at, field, old_val, new_val) VALUES (?,?,?,?,?)",
+            (iid, ts, f, old, new),
+        )
 
 
 def seed(conn: sqlite3.Connection, items: list[dict], label: str = "") -> dict:
@@ -678,6 +723,42 @@ def change_tag(r: dict) -> str:
     return ""
 
 
+def attach_changes(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
+    """挂最近一次变更流水里的字段级差异（原文 / 改后文都留着）。"""
+    for r in rows:
+        last = conn.execute(
+            "SELECT seen_at FROM change_log WHERE item_id=? ORDER BY seen_at DESC LIMIT 1",
+            (r["id"],)).fetchone()
+        if not last:
+            r["changes"] = []
+            continue
+        r["changes"] = [dict(x) for x in conn.execute(
+            "SELECT field, old_val, new_val FROM change_log WHERE item_id=? AND seen_at=? ORDER BY rowid",
+            (r["id"], last["seen_at"]))]
+    return rows
+
+
+def changed_text(r: dict, max_len: int = 60) -> str:
+    """把变更流水写成“标题「旧」→「新」；条件「旧」→「新」”；价格写成“旧 → 新（涨/降 X 元）”。"""
+    out = []
+    for c in r.get("changes") or []:
+        lab = FIELD_LABELS.get(c["field"], c["field"])
+        o, n = c["old_val"], c["new_val"]
+        if c["field"] in ("price", "origin_price"):
+            try:
+                d = float(n) - float(o)
+                out.append(f"{lab} {o} → {n}（{'涨' if d > 0 else '降'} {abs(d):g} 元）")
+                continue
+            except (TypeError, ValueError):
+                pass
+        if len(o) > max_len:
+            o = o[:max_len] + "…"
+        if len(n) > max_len:
+            n = n[:max_len] + "…"
+        out.append(f"{lab}「{o or '空'}」→「{n or '空'}」")
+    return "；".join(out)
+
+
 EXPIRY_SOON_DAYS = 3
 
 
@@ -770,13 +851,16 @@ def list_active(conn: sqlite3.Connection, limit: int = 50, include_pending: bool
     attach_expiry(rows)
     attach_presence(conn, rows)
     attach_prev_price(conn, rows)
+    attach_changes(conn, rows)
     for r in rows:
         if r.get("rank") != 1:
             continue
         d = r.get("change_dir")
         r["rank_label"] = {"up": "changed_up", "down": "changed_down",
                            "same": "changed_same"}.get(d, r.get("rank_label", "changed"))
-        r.setdefault("delta", change_tag(r) or "价格未变，套餐/条件/评价有更新")
+        extra = changed_text(r)
+        r.setdefault("delta", (change_tag(r) or "价格未变，套餐/条件/评价有更新")
+                     + (f"；{extra}" if extra else ""))
     out = {"count": len(rows), "items": rows}
     if include_pending:
         out["pending"] = [dict(r) for r in conn.execute(
@@ -808,6 +892,7 @@ def report_markdown(conn: sqlite3.Connection) -> str:
     attach_expiry(rows)
     attach_presence(conn, rows)
     attach_prev_price(conn, rows)
+    attach_changes(conn, rows)
     urgent = [r for r in rows if r.get("days_left") is not None and 0 <= r["days_left"] <= EXPIRY_SOON_DAYS]
     urgent.sort(key=lambda r: (r["days_left"], r["price"] if r["price"] is not None else 1e9))
     urgent_ids = {r["id"] for r in urgent}
@@ -841,6 +926,9 @@ def report_markdown(conn: sqlite3.Connection) -> str:
             ct = change_tag(r)
             if ct:
                 lines.append(f"  - 变动：{ct}")
+                cx = changed_text(r)
+                if cx:
+                    lines.append(f"  - 原文：{cx}")
             en = expiry_note(r)
             if en:
                 lines.append(f"  - 截止：{r['valid_to'] or ''}（{en}）")
@@ -1044,6 +1132,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     attach_expiry(rows)
     attach_presence(conn, rows)
     attach_prev_price(conn, rows)
+    attach_changes(conn, rows)
     pend = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
     blk = [dict(r) for r in conn.execute("SELECT * FROM items WHERE status='blocked' ORDER BY price ASC")]
@@ -1087,6 +1176,8 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         if en:
             disc += f"<span class=\"tag up\">{html.escape(en)}</span>"
         neg = f"<div class=\"warn\">提醒：{html.escape(r['negative'])}</div>" if r["negative"] else ""
+        cx = changed_text(r)
+        cxd = f"<div class=\"meta\">原文：{html.escape(cx)}</div>" if cx else ""
         share = r["share_url"] or ("https://www.douyin.com/search/" + quote(r["poi_name"]))
         kind = "团购页" if r["share_url"] else "抖音搜索"
         link = f"<div class=\"meta\"><a href=\"{html.escape(share)}\" style=\"color:var(--dim)\">{kind} · {html.escape(r['poi_name'])}</a></div>"
@@ -1095,7 +1186,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
             f"<div class=\"row\"><span class=\"name\">{html.escape(r['poi_name'])}{disc}</span>"
             f"<span class=\"price\">{price}</span></div>"
             f"<div class=\"meta\">{html.escape(r['product'])} · {html.escape(r['address'] or '')}</div>"
-            f"<div class=\"meta\">{html.escape(r['conditions'] or '')}</div>{neg}{link}</div>"
+            f"<div class=\"meta\">{html.escape(r['conditions'] or '')}</div>{cxd}{neg}{link}</div>"
         )
         copy_lines.append(f"{r['poi_name']}｜{r['product']}｜{price}{(' ' + r['discount']) if r['discount'] else ''}{('（' + pnote + '）') if pnote else ''}{('｜' + ct) if ct else ''}｜{r['address'] or ''}")
         if pn:
@@ -1104,6 +1195,8 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
             copy_lines.append(f"　截止 {r['valid_to'] or ''}（{en}）")
         if r["negative"]:
             copy_lines.append(f"　提醒：{r['negative']}")
+        if cx:
+            copy_lines.append(f"　原文：{cx}")
         copy_lines.append("")
 
     if urgent:
