@@ -400,10 +400,7 @@ def negative_reason(item: dict) -> str:
 def _upsert(conn: sqlite3.Connection, item: dict, rank: int, ref_day: date) -> None:
     iid = item_id_of(item)
     status, reason = evaluate_validity(item, ref_day)
-    if status == "active":
-        neg = negative_reason(item)
-        if neg:
-            status, reason = "blocked", f"负面反馈：{neg}"
+    # 负面反馈只做提示、不剔除：状态照常 active，负面内容由 review_note 渲染成红字提示
     chash = content_hash_of(item)
     ts = now_iso()
     # 覆盖前先把旧行留下来，才能记下"原文 → 改后文"的逐字段差异
@@ -598,10 +595,6 @@ def validate_all(conn: sqlite3.Connection, ref_day: date | None = None) -> dict:
     for r in conn.execute("SELECT * FROM items"):
         item = dict(r)
         status, reason = evaluate_validity(item, ref_day)
-        if status == "active":
-            neg = negative_reason(item)
-            if neg:
-                status, reason = "blocked", f"负面反馈：{neg}"
         conn.execute("UPDATE items SET status=?, status_reason=?, last_seen=? WHERE id=?",
                      (status, reason, now_iso(), item["id"]))
         if status == "expired":
@@ -762,7 +755,10 @@ def changed_text(r: dict, max_len: int = 60) -> str:
 # 只挑“评论里提到的具体内容”，不写判断：差评是主观的，3 块 8 的羊杂嫌肉少不算坑
 REVIEW_KEYS = ("差评", "评论", "提及", "另收", "额外收", "只能", "只开到", "排队",
                "偏酸", "缩水", "不符", "虚假", "拒", "自带", "限时", "称重", "加价")
-_LEAD = re.compile(r"^(个别|部分|多条|有|历史)?(差评|评论)(多次)?(提到|称|反映|指出|说|提及)?(过)?[：:，, ]*")
+_LEAD = re.compile(
+    r"^(个别|部分|多条|有|历史)?(评论区|评论|差评)(多次)?"
+    r"(提到|称|反映|指出|说|提及)?(过)?(里|区)?(有)?(个)?"
+    r"(买家|顾客|用户|网友|人)?[：:，, ]*")
 
 
 def review_note(r: dict) -> str:
@@ -780,8 +776,13 @@ def review_note(r: dict) -> str:
             if not m or m.end() == 0:
                 break
             seg = seg[m.end():].strip()
-        if len(seg) >= 4 and seg not in picked:
-            picked.append(seg)
+        if len(seg) < 4:
+            continue
+        # 同一句常同时挂在 note 和 negative 上，短句被长句包含时只留长的
+        if any(seg in p for p in picked):
+            continue
+        picked = [p for p in picked if not (p in seg)]
+        picked.append(seg)
     if not picked:
         return ""
     score = r.get("review_score")
@@ -929,10 +930,8 @@ def report_markdown(conn: sqlite3.Connection) -> str:
     rows = [r for r in rows if r["id"] not in urgent_ids]
     pend = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
-    blk = [dict(r) for r in conn.execute(
-        "SELECT * FROM items WHERE status='blocked' ORDER BY price ASC")]
     lines = [f"# {get_city(conn)}薅羊毛日报（{today().isoformat()}）", "",
-             f"有效 {len(rows) + len(urgent)} 条｜快到期 {len(urgent)} 条｜未生效 {len(pend)} 条｜因负面反馈剔除 {len(blk)} 条", ""]
+             f"有效 {len(rows) + len(urgent)} 条｜快到期 {len(urgent)} 条｜未生效 {len(pend)} 条", ""]
     if urgent:
         lines += [f"## 快到期（{EXPIRY_SOON_DAYS} 天内，{len(urgent)} 条）", ""]
         for r in urgent:
@@ -964,8 +963,6 @@ def report_markdown(conn: sqlite3.Connection) -> str:
                 lines.append(f"  - 截止：{r['valid_to'] or ''}（{en}）")
             if r["status_reason"]:
                 lines.append(f"  - 有效期：{r['status_reason']}")
-            if r["negative"]:
-                lines.append(f"  - 提醒：{r['negative']}")
             rv = review_note(r)
             if rv:
                 lines.append(f"  - 评论：{rv}")
@@ -977,21 +974,15 @@ def report_markdown(conn: sqlite3.Connection) -> str:
         for r in pend:
             lines.append(f"- {r['poi_name']}｜{r['product']}｜{r['valid_from']} 起可用")
         lines.append("")
-    if blk:
-        lines += [f"## 因负面反馈剔除（{len(blk)} 条）", ""]
-        for r in blk:
-            lines.append(f"- {r['poi_name']}｜{r['product']}｜{r['status_reason']}")
-        lines.append("")
     return "\n".join(lines)
-
 
 SHARE_CSS = """
 @font-face{font-family:"Noto Sans SC";font-style:normal;font-weight:400;font-display:swap;
 src:url("https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-sc@5.0.0/files/noto-sans-sc-chinese-simplified-400-normal.woff2") format("woff2")}
-:root{--bg:#0f1115;--card:#171a21;--line:#262b36;--fg:#e8ecf3;--dim:#8b94a7;--accent:#58c26a;--hot:#ffb64d;--bar:rgba(15,17,21,.93);--hotline:rgba(255,182,77,.45);--hotbg1:rgba(255,182,77,.08);--hotbg2:rgba(23,26,33,.9);--warn:#e0a83c;--hint:#e0a83c}
-@media (prefers-color-scheme: light){:root:not([data-theme]){--bg:#f5f6f8;--card:#ffffff;--line:#e3e7ee;--fg:#1b1f27;--dim:#6b7484;--accent:#127a3d;--hot:#a35f00;--bar:rgba(245,246,248,.94);--hotline:rgba(163,95,0,.38);--hotbg1:rgba(255,196,80,.18);--hotbg2:rgba(255,255,255,.96);--warn:#8f5c00;--hint:#8f5c00}}
-html[data-theme="light"]{--bg:#f5f6f8;--card:#ffffff;--line:#e3e7ee;--fg:#1b1f27;--dim:#6b7484;--accent:#127a3d;--hot:#a35f00;--bar:rgba(245,246,248,.94);--hotline:rgba(163,95,0,.38);--hotbg1:rgba(255,196,80,.18);--hotbg2:rgba(255,255,255,.96);--warn:#8f5c00;--hint:#8f5c00}
-html[data-theme="dark"]{--bg:#0f1115;--card:#171a21;--line:#262b36;--fg:#e8ecf3;--dim:#8b94a7;--accent:#58c26a;--hot:#ffb64d;--bar:rgba(15,17,21,.93);--hotline:rgba(255,182,77,.45);--hotbg1:rgba(255,182,77,.08);--hotbg2:rgba(23,26,33,.9);--warn:#e0a83c;--hint:#e0a83c}
+:root{--bg:#0f1115;--card:#171a21;--line:#262b36;--fg:#e8ecf3;--dim:#8b94a7;--accent:#58c26a;--hot:#ffb64d;--bar:rgba(15,17,21,.93);--hotline:rgba(255,182,77,.45);--hotbg1:rgba(255,182,77,.08);--hotbg2:rgba(23,26,33,.9);--rv:#ff8a7a;--rv:#ff8a7a;--warn:#e0a83c;--hint:#e0a83c}
+@media (prefers-color-scheme: light){:root:not([data-theme]){--bg:#f5f6f8;--card:#ffffff;--line:#e3e7ee;--fg:#1b1f27;--dim:#6b7484;--accent:#127a3d;--hot:#a35f00;--bar:rgba(245,246,248,.94);--hotline:rgba(163,95,0,.38);--hotbg1:rgba(255,196,80,.18);--hotbg2:rgba(255,255,255,.96);--rv:#b03a2e;--rv:#b03a2e;--warn:#8f5c00;--hint:#8f5c00}}
+html[data-theme="light"]{--bg:#f5f6f8;--card:#ffffff;--line:#e3e7ee;--fg:#1b1f27;--dim:#6b7484;--accent:#127a3d;--hot:#a35f00;--bar:rgba(245,246,248,.94);--hotline:rgba(163,95,0,.38);--hotbg1:rgba(255,196,80,.18);--hotbg2:rgba(255,255,255,.96);--rv:#b03a2e;--warn:#8f5c00;--hint:#8f5c00}
+html[data-theme="dark"]{--bg:#0f1115;--card:#171a21;--line:#262b36;--fg:#e8ecf3;--dim:#8b94a7;--accent:#58c26a;--hot:#ffb64d;--bar:rgba(15,17,21,.93);--hotline:rgba(255,182,77,.45);--hotbg1:rgba(255,182,77,.08);--hotbg2:rgba(23,26,33,.9);--rv:#ff8a7a;--warn:#e0a83c;--hint:#e0a83c}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
 font:15px/1.6 "Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif}
 .wrap{max-width:760px;margin:0 auto;padding:28px 18px 60px}
@@ -1003,6 +994,7 @@ h2{font-size:15px;margin:26px 0 10px;color:var(--accent);letter-spacing:.5px}
 .meta{color:var(--dim);font-size:12.5px;margin-top:4px}
 .tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--line);color:var(--dim);margin-left:6px}
 .warn{color:var(--warn);font-size:12px;margin-top:6px}
+.rv{color:var(--rv);font-size:12px;margin-top:6px}
 .foot{color:var(--dim);font-size:12px;margin-top:30px;border-top:1px solid var(--line);padding-top:14px}
 .topbar{position:sticky;top:0;z-index:9;display:flex;justify-content:flex-end;gap:8px;margin:-28px -18px 16px;padding:10px 18px;background:var(--bar);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
 .topbar button{appearance:none;cursor:pointer;font:13px/1 inherit;padding:7px 15px;border-radius:999px;border:1px solid var(--accent);background:transparent;color:var(--accent)}
@@ -1168,7 +1160,6 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     attach_changes(conn, rows)
     pend = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
-    blk = [dict(r) for r in conn.execute("SELECT * FROM items WHERE status='blocked' ORDER BY price ASC")]
     urgent = [r for r in rows if r.get("days_left") is not None
               and 0 <= r["days_left"] <= EXPIRY_SOON_DAYS]
     urgent.sort(key=lambda r: (r["days_left"], r["price"] if r["price"] is not None else 1e9))
@@ -1178,7 +1169,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     rest = [r for r in rows if r["id"] not in urgent_ids and not is_bait(r, city)]
     groups = {0: "今日新增", 1: "价格/内容有变动", 2: "持续在售"}
     sub_note = note or (f"有效 {len(rows)} 条（含引流价 {len(bait)} 条·快到期 {len(urgent)} 条）"
-                        f"· 未生效 {len(pend)} 条 · 负面剔除 {len(blk)} 条")
+                        f"· 未生效 {len(pend)} 条")
     parts = [
         "<!doctype html><html lang=\"zh-CN\" data-canvas-width=\"760\" data-canvas-height=\"1580\"><head><meta charset=\"utf-8\">",
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
@@ -1208,11 +1199,11 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         en = expiry_note(r)
         if en:
             disc += f"<span class=\"tag up\">{html.escape(en)}</span>"
-        neg = f"<div class=\"warn\">提醒：{html.escape(r['negative'])}</div>" if r["negative"] else ""
+        neg = ""
         cx = changed_text(r)
         cxd = f"<div class=\"meta\">原文：{html.escape(cx)}</div>" if cx else ""
         rv = review_note(r)
-        rvd = f"<div class=\"meta\">评论：{html.escape(rv)}</div>" if rv else ""
+        rvd = f"<div class=\"rv\">评论：{html.escape(rv)}</div>" if rv else ""
         share = r["share_url"] or ("https://www.douyin.com/search/" + quote(r["poi_name"]))
         kind = "团购页" if r["share_url"] else "抖音搜索"
         link = f"<div class=\"meta\"><a href=\"{html.escape(share)}\" style=\"color:var(--dim)\">{kind} · {html.escape(r['poi_name'])}</a></div>"
@@ -1228,8 +1219,8 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
             copy_lines.append(f"　{pn}")
         if en:
             copy_lines.append(f"　截止 {r['valid_to'] or ''}（{en}）")
-        if r["negative"]:
-            copy_lines.append(f"　提醒：{r['negative']}")
+        if rv:
+            copy_lines.append(f"　评论：{rv}")
         if cx:
             copy_lines.append(f"　原文：{cx}")
         copy_lines.append("")
@@ -1266,14 +1257,6 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         copy_lines.append("【未生效】")
         for r in pend:
             copy_lines.append(f"{r['poi_name']}｜{r['product']}｜{r['valid_from'] or ''} 起")
-    if blk:
-        parts.append(f"<h2>因负面反馈剔除（{len(blk)}）</h2>")
-        for r in blk:
-            parts.append(f"<div class=\"deal\"><div class=\"row\"><span class=\"name\">{html.escape(r['poi_name'])}</span></div>"
-                         f"<div class=\"warn\">{html.escape(r['status_reason'])}</div></div>")
-        copy_lines.append("【负面剔除】")
-        for r in blk:
-            copy_lines.append(f"{r['poi_name']}｜{r['status_reason']}")
     copy_text = "\n".join(copy_lines).strip()
     parts.append(f"<pre id=\"copytext\" style=\"display:none\">{html.escape(copy_text)}</pre>")
     parts.append("<div class=\"foot\">数据来自抖音本地生活团购页，每日更新；价格、库存、活动规则以平台结算页为准。</div></div></body></html>")
