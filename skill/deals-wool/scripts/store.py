@@ -769,6 +769,23 @@ def attach_changes(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
         r["changes"] = [dict(x) for x in conn.execute(
             "SELECT field, old_val, new_val FROM change_log WHERE item_id=? AND seen_at=? ORDER BY rowid",
             (r["id"], last["seen_at"]))]
+        # 原文价在今天之前从未以真实抓取出现过（只当天抓到、或只是补录口径），
+        # 就不算可靠基准：涨跌标记与“原文 → 改后”都不成立，流水留档但不上页面。
+        r["price_old_stale"] = False
+        for c in r["changes"]:
+            if c["field"] != "price" or not c["old_val"]:
+                continue
+            try:
+                v = float(c["old_val"])
+            except (TypeError, ValueError):
+                continue
+            prior = conn.execute(
+                "SELECT 1 FROM price_history WHERE item_id=? AND abs(price-?)<0.005 "
+                "AND substr(seen_at,1,10)<substr(?,1,10) "
+                "AND COALESCE(source,'ingest')<>'backfill' LIMIT 1",
+                (r["id"], v, last["seen_at"])).fetchone()
+            if not prior:
+                r["price_old_stale"] = True
     return rows
 
 
@@ -785,7 +802,7 @@ def changed_text(r: dict, max_len: int = 60) -> str:
         lab = FIELD_LABELS.get(c["field"], c["field"])
         o, n = c["old_val"], c["new_val"]
         if c["field"] == "price":
-            if r.get("change_dir"):
+            if r.get("change_dir") or r.get("price_old_stale"):
                 continue
             try:
                 d = float(n) - float(o)
