@@ -338,10 +338,47 @@ def _s_caption(v) -> str:
     return "" if v is None else str(v).strip()
 
 
+def doctor() -> dict:
+    """开工自检：平台会把 /runtime/user_skills 与工作区 .user_skills 下的技能目录重铺成实体副本（旧快照），
+    软链一被顶掉，早上 8 点任务就用旧脚本、旧库跑。这里检查入口是否仍指向仓内目录，
+    被顶掉就先把旧副本改名备份、再重建软链；顺带核对两边 store.py 是否同一版本。
+    Windows 端没有这套软链，直接跳过。"""
+    import platform
+
+    repo = os.path.realpath(SKILL_ROOT)
+    out = {"platform": platform.system(), "repo": repo, "fixed": [], "ok": [], "skipped": [], "differ": []}
+    if platform.system() == "Windows":
+        out["skipped"].append("Windows 端不用软链，跳过")
+        return out
+
+    links = ["/runtime/user_skills/deals-wool",
+             os.path.expanduser("~/.doubao/agent_mode/workspace/.user_skills/deals-wool")]
+    for p in links:
+        if not os.path.lexists(p):
+            out["skipped"].append(f"{p} 不存在")
+            continue
+        if os.path.realpath(p) == repo:
+            out["ok"].append(p)
+            continue
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        backup = f"{p}.stale-{stamp}"
+        os.rename(p, backup)
+        os.symlink(repo, p)
+        out["fixed"].append({"path": p, "backup": backup})
+
+    mine = pathlib.Path(HERE, "store.py").read_bytes()
+    for p in links:
+        q = pathlib.Path(p, "scripts", "store.py")
+        if q.exists() and q.read_bytes() != mine:
+            out["differ"].append(str(q))
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["init", "ingest", "validate", "list", "report", "status", "share", "shot",
-                                    "cities", "prune", "export", "import", "caption-gate", "add", "geo", "targets"])
+                                    "cities", "prune", "export", "import", "caption-gate", "add", "geo", "targets",
+                                    "doctor"])
     ap.add_argument("--city", default=store.DEFAULT_CITY)
     ap.add_argument("--items")
     ap.add_argument("--seed")
@@ -367,6 +404,10 @@ def main() -> None:
 
     city = store._city_clean(ns.city)
     slug = store.city_slug(city)
+
+    if ns.cmd == "doctor":
+        print(json.dumps(doctor(), ensure_ascii=False, indent=2))
+        return
 
     if ns.cmd == "prune":
         keep = int(os.environ.get("DEALS_KEEP_DAYS", ns.keep_days))

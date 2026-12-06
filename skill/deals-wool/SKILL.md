@@ -45,7 +45,7 @@ description: 本地每日薅羊毛情报（多城市，按城市分库）。先�
 - **较上周涨 / 降 X 元**：拿 7 天前最后一条记录与当前价比，涨了打红标、降了打绿标。
 - 记录不足时什么都不标，页面和日报都不出现这几个字。
 
-**不剔除、只提示（红字）**：负面反馈不再把条目置 `blocked`——差评是别人嘴里的话，商品还是那个商品，值不值由人自己判断。负面只写进 `note` / `negative`，由 `review_note` 渲染成一行红字「评论：…」。红字用主题变量 `--rv`（深色底亮红 `#ff8a7a`、浅色底暗红 `#b03a2e`），不加底色、不加图标、字号不变；一种红，不按轻重分深浅。页面与日报都不再有「因负面反馈剔除」区块，`active` 就是全部在售条目。历史被剔的条目用 `validate_all` 复出（会重算状态，负面原因留在 `negative` 里继续显示）。
+**不剔除、只提示（红字）**：负面反馈不再把条目置 `blocked`——差评是别人嘴里的话，商品还是那个商品，值不值由人自己判断。负面只写进 `note` / `negative`，由 `review_note` 渲染成一行红字「评论：…」。红字用主题变量 `--rv`（深色底亮红 `#ff8a7a`、浅色底暗红 `#b03a2e`），不加底色、不加图标、字号不变；一种红，不按轻重分深浅。页面与日报都不再有「因负面反馈剔除」区块，`active` 就是全部在售条目。历史被剔的条目用 `validate_all` 复出（会重算状态，负面原因留在 `negative` 里继续显示）。**负面只加不减**：抓取源这次没回 `negative` / `review_score`，`_upsert` 会留用旧值，不会把昨天记下的红字写成“空”——只有明确抓到新的负面事实才覆盖。否则每跑一次不带评价的批次就抹掉一批坑。
 
 **评论提示（只陈述、不判断）**：`review_note` 从 `note` / `negative` 里按「；。：」断句，挑含「差评 / 评论 / 另收 / 排队 / 缩水 / 拒 / 限时 / 称重」等词的句子，剥掉“个别差评提到”这类引导词，输出一行「评论：评分 4.2；评论提及：…」，挂在条目条件行下面。**不许写“风险未排除”“别去”“坑”这类判断，也不许加角标或红色警示**——差评是主观的：3 块 8 的羊杂嫌肉少不算坑。评论**不参与排序、不参与剔除、不降权**；整店剔除只认四类客观事实（食安问题、隐形收费、券不能用、称重与描述不符）。
 
@@ -107,6 +107,7 @@ deals.py export --city 吴忠 --out d.json     # 整库导出（两端同步用�
 deals.py import --city 吴忠 --from d.json --mode replace   # 整库灌回（会先备份 .bak）
 deals.py caption-gate --items caps.json      # 达人视频文案达标判定
 deals.py add --city 银川 --items one.json    # 手动加单（刷到的券直接入库）
+deals.py doctor                              # 开工自检：运行目录软链被平台重铺就自动修回（Linux）
 ```
 
 - `--city` 缺省为银川；`--db` 可强制指定库里，`DEALS_DB` 环境变量优先级最高。
@@ -138,7 +139,8 @@ deals.py add --city 银川 --items one.json    # 手动加单（刷到的券直�
 ## 分享链接
 
 - `deals.py share --city X` 生成手机端可读的 HTML，标题带城市，每条带锚点 `#deal-门店`。
-- 分享页每条都挂链接：有 `share_url`（团购直链）就用直链；没有时回落到“抖音搜索直达” `https://www.douyin.com/search/<门店名>`，页面标注是“抖音搜索”而不是“团购页”，不假装成商品链接。
+- 分享页每条都挂链接：有 `share_url`（团购直链）就用直链；没有时回落到“抖音搜索直达” `https://www.douyin.com/search/<门店名>`。
+- **链接类型按 URL 判，不按有没有链接判**：`share_url` 里只要含 `/search/`（库里现存的全是这个形态），标签写「抖音搜索」；其它才写「团购页」。别因为 `share_url` 非空就喊团购页——那会把搜索页伪装成商品链接。
 - 生成后上传拿短链（`FileBatchUpload` → `aka.doubaocdn.com/s/xxx`），浏览器打开是 `text/html`，可直接转发。短链对 HEAD 请求返回 404 属正常，用 GET 才是 200。
 - **交付形态固定为短链**：正文里把 `https://aka.doubaocdn.com/s/xxx` 当纯文本给出（一行、可直接点开或复制转发），不把 `share-*.html` 当附件交付、不调 `present_files` 展示文件卡——文件卡用户拿不到能转发的链接。HTML 只是源文件，留在 `reports/` 即可；只有用户明确要“文件/附件/下载”时才给绝对路径。
 - 上传后先自己 GET 一次（`curl -sL -w '%{http_code}'`）确认 200 且页面里能搜到当日门店名，再交付；HEAD 404 不算失效。
@@ -261,6 +263,7 @@ python tools/scrape_queue.py status --province 河北    # 看某省进度
 - 只有 `.md` 日报能解析；只剩 `.html` 的城市补不了。
 ## 平台会重置运行目录（必查）
 
-- 云主机每次新会话启动，平台可能把 `/runtime/user_skills/deals-wool` 与 `~/.doubao/agent_mode/workspace/.user_skills/deals-wool` 重新铺成**实体副本快照**（旧 `SKILL.md` + 旧库），软链会被顶掉。开工第一件事：`readlink -f` 看它是不是还指向仓内目录。
-- 被重置就 `mv` 成 `.deals-wool.stale-<时间戳>` 备份、再 `ln -s <云端仓>/skill/deals-wool <该路径>`；否则早上 8 点的任务会用旧脚本 + 旧库跑，出的日报和页面都是过期的。
+- 云主机每次新会话启动，平台可能把 `/runtime/user_skills/deals-wool` 与 `~/.doubao/agent_mode/workspace/.user_skills/deals-wool` 重新铺成**实体副本快照**（旧 `SKILL.md` + 旧库），软链会被顶掉。
+- **开工第一件事跑 `deals.py doctor`**（Linux 才有效，Windows 直接跳过）：它自己比对两个入口的真实路径，被顶掉就把旧副本改名成 `.deals-wool.stale-<时间戳>` 再重建软链，并核对两边 `store.py` 是否同版本。返回里 `fixed` 非空就说明刚被重铺过。
+- 手工兜底：`mv` 成 `.deals-wool.stale-<时间戳>` 备份、再 `ln -s <云端仓>/skill/deals-wool <该路径>`；不修的话早上 8 点的任务会用旧脚本 + 旧库跑，出的日报和页面都是过期的。
 - 校验办法：`sha256sum /runtime/user_skills/deals-wool/scripts/store.py` 与仓内同文件一致；`deals.py status --city 银川` 走运行目录入口时看到的 `price_history` / `presence` 行数应当与仓内库相同。

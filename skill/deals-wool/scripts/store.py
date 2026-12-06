@@ -399,13 +399,19 @@ def negative_reason(item: dict) -> str:
 
 def _upsert(conn: sqlite3.Connection, item: dict, rank: int, ref_day: date) -> None:
     iid = item_id_of(item)
-    status, reason = evaluate_validity(item, ref_day)
-    # 负面反馈只做提示、不剔除：状态照常 active，负面内容由 review_note 渲染成红字提示
-    chash = content_hash_of(item)
     ts = now_iso()
     # 覆盖前先把旧行留下来，才能记下"原文 → 改后文"的逐字段差异
     prev = conn.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
     prev = dict(prev) if prev else {}
+    # 抓取源这次没回负面/评分，不等于昨天的负面自动消失：留旧值，负面只加不减。
+    # 否则每跑一次未带评价的批次，红字提醒就被写成“空”，等于把坑抹掉。
+    if not _s(item.get("negative")) and _s(prev.get("negative")):
+        item = dict(item, negative=prev.get("negative"))
+    if item.get("review_score") is None and prev.get("review_score") is not None:
+        item = dict(item, review_score=prev.get("review_score"))
+    status, reason = evaluate_validity(item, ref_day)
+    # 负面反馈只做提示、不剔除：状态照常 active，负面内容由 review_note 渲染成红字提示
+    chash = content_hash_of(item)
     conn.execute(
         """INSERT INTO items (id, city, category, poi_name, address, product, price,
              origin_price, discount, saving, conditions, valid_from, valid_to,
@@ -1203,7 +1209,9 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         rv = review_note(r)
         rvd = f"<div class=\"rv\">评论：{html.escape(rv)}</div>" if rv else ""
         share = r["share_url"] or ("https://www.douyin.com/search/" + quote(r["poi_name"]))
-        kind = "团购页" if r["share_url"] else "抖音搜索"
+        # 库里存的多数是 https://www.douyin.com/search/店名 这类搜索页，不能跟着有链接就喊“团购页”
+        su = r["share_url"] or ""
+        kind = "抖音搜索" if (not su or "/search/" in su) else "团购页"
         link = f"<div class=\"meta\"><a href=\"{html.escape(share)}\" style=\"color:var(--dim)\">{kind} · {html.escape(r['poi_name'])}</a></div>"
         parts.append(
             f"<div class=\"{cls}\" id=\"deal-{html.escape(_slug(r['poi_name']))}\">"
