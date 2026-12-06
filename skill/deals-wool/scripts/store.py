@@ -484,6 +484,27 @@ def _norm_val(v) -> str:
     return str(v).strip()
 
 
+# 标题里这些装饰符和表情常被商家来回改（今天“【单人自助】火锅”，明天“火锅”），
+# 拿它判变动等于天天报“标题改了”，实际一个字的意思都没变。
+_DECOR = re.compile(r"[【】\[\]（）()🔥🥇✨🎉‼️!！\s·・\-—_]+")
+
+
+def _same_content(field: str, old: str, new: str) -> bool:
+    """两个值是不是“实际没变”：只差装饰符、或同一件事换了说法。"""
+    if old == new:
+        return True
+    if field in ("product", "conditions"):
+        return _DECOR.sub("", old) == _DECOR.sub("", new)
+    if field == "negative":
+        # 负面只认“从无到有”或换了内容；同一件事换个说法（“差评：…”→“评论提及：…”）不算
+        if not old:
+            return False
+        import difflib
+        a, b = _DECOR.sub("", old), _DECOR.sub("", new)
+        return difflib.SequenceMatcher(None, a, b).ratio() > 0.6
+    return False
+
+
 def _log_changes(conn: sqlite3.Connection, iid: str, prev: dict, item: dict, ts: str) -> None:
     """逐字段比对新旧内容，有差异就落一条变更流水（原文、改后文都留着）。"""
     if not prev:
@@ -491,7 +512,7 @@ def _log_changes(conn: sqlite3.Connection, iid: str, prev: dict, item: dict, ts:
     for f in TRACK_FIELDS:
         old = _norm_val(prev.get(f))
         new = _norm_val(item.get(f))
-        if old == new:
+        if _same_content(f, old, new):
             continue
         conn.execute(
             "INSERT INTO change_log (item_id, seen_at, field, old_val, new_val) VALUES (?,?,?,?,?)",
@@ -776,7 +797,12 @@ def changed_text(r: dict, max_len: int = 60) -> str:
             o = o[:max_len] + "…"
         if len(n) > max_len:
             n = n[:max_len] + "…"
-        out.append(f"{lab}「{o or '空'}」→「{n or '空'}」")
+        if not o:
+            out.append(f"{lab}新增：{n}")
+            continue
+        if not n:
+            continue
+        out.append(f"{lab}「{o}」→「{n}」")
     return "；".join(out)
 
 
