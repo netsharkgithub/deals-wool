@@ -769,6 +769,14 @@ def list_active(conn: sqlite3.Connection, limit: int = 50, include_pending: bool
     attach_price_stats(conn, rows)
     attach_expiry(rows)
     attach_presence(conn, rows)
+    attach_prev_price(conn, rows)
+    for r in rows:
+        if r.get("rank") != 1:
+            continue
+        d = r.get("change_dir")
+        r["rank_label"] = {"up": "changed_up", "down": "changed_down",
+                           "same": "changed_same"}.get(d, r.get("rank_label", "changed"))
+        r.setdefault("delta", change_tag(r) or "价格未变，套餐/条件/评价有更新")
     out = {"count": len(rows), "items": rows}
     if include_pending:
         out["pending"] = [dict(r) for r in conn.execute(
