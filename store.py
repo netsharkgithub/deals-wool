@@ -928,10 +928,9 @@ def report_markdown(conn: sqlite3.Connection) -> str:
     urgent.sort(key=lambda r: (r["days_left"], r["price"] if r["price"] is not None else 1e9))
     urgent_ids = {r["id"] for r in urgent}
     rows = [r for r in rows if r["id"] not in urgent_ids]
-    pend = [dict(r) for r in conn.execute(
-        "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
+    # 未生效的一律不出现在日报里，到日由 validate_all 转 active 自然登榜
     lines = [f"# {get_city(conn)}薅羊毛日报（{today().isoformat()}）", "",
-             f"有效 {len(rows) + len(urgent)} 条｜快到期 {len(urgent)} 条｜未生效 {len(pend)} 条", ""]
+             f"有效 {len(rows) + len(urgent)} 条｜快到期 {len(urgent)} 条", ""]
     if urgent:
         lines += [f"## 快到期（{EXPIRY_SOON_DAYS} 天内，{len(urgent)} 条）", ""]
         for r in urgent:
@@ -968,11 +967,6 @@ def report_markdown(conn: sqlite3.Connection) -> str:
                 lines.append(f"  - 评论：{rv}")
             share = r["share_url"] or ("https://www.douyin.com/search/" + quote(r["poi_name"]))
             lines.append(f"  - 链接：{share}")
-        lines.append("")
-    if pend:
-        lines += [f"## 未生效（{len(pend)} 条，不计入今日清单）", ""]
-        for r in pend:
-            lines.append(f"- {r['poi_name']}｜{r['product']}｜{r['valid_from']} 起可用")
         lines.append("")
     return "\n".join(lines)
 
@@ -1158,8 +1152,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     attach_presence(conn, rows)
     attach_prev_price(conn, rows)
     attach_changes(conn, rows)
-    pend = [dict(r) for r in conn.execute(
-        "SELECT * FROM items WHERE status='pending' ORDER BY valid_from ASC")]
+    # 未生效条目不上页面：到日由 validate_all 转 active 自然出现
     urgent = [r for r in rows if r.get("days_left") is not None
               and 0 <= r["days_left"] <= EXPIRY_SOON_DAYS]
     urgent.sort(key=lambda r: (r["days_left"], r["price"] if r["price"] is not None else 1e9))
@@ -1168,8 +1161,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
                   key=lambda r: (r["price"] if r["price"] is not None else 1e9))
     rest = [r for r in rows if r["id"] not in urgent_ids and not is_bait(r, city)]
     groups = {0: "今日新增", 1: "价格/内容有变动", 2: "持续在售"}
-    sub_note = note or (f"有效 {len(rows)} 条（含引流价 {len(bait)} 条·快到期 {len(urgent)} 条）"
-                        f"· 未生效 {len(pend)} 条")
+    sub_note = note or (f"有效 {len(rows)} 条（含引流价 {len(bait)} 条·快到期 {len(urgent)} 条）")
     parts = [
         "<!doctype html><html lang=\"zh-CN\" data-canvas-width=\"760\" data-canvas-height=\"1580\"><head><meta charset=\"utf-8\">",
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
@@ -1248,15 +1240,6 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         for r in group:
             emit(r)
 
-    if pend:
-        parts.append(f"<h2>未生效（{len(pend)}）</h2>")
-        for r in pend:
-            parts.append(f"<div class=\"deal\"><div class=\"row\"><span class=\"name\">{html.escape(r['poi_name'])}</span>"
-                         f"<span class=\"meta\">{html.escape(r['valid_from'] or '')} 起</span></div>"
-                         f"<div class=\"meta\">{html.escape(r['product'])}</div></div>")
-        copy_lines.append("【未生效】")
-        for r in pend:
-            copy_lines.append(f"{r['poi_name']}｜{r['product']}｜{r['valid_from'] or ''} 起")
     copy_text = "\n".join(copy_lines).strip()
     parts.append(f"<pre id=\"copytext\" style=\"display:none\">{html.escape(copy_text)}</pre>")
     parts.append("<div class=\"foot\">数据来自抖音本地生活团购页，每日更新；价格、库存、活动规则以平台结算页为准。</div></div></body></html>")
