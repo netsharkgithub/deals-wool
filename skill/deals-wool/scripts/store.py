@@ -759,6 +759,36 @@ def changed_text(r: dict, max_len: int = 60) -> str:
     return "；".join(out)
 
 
+# 只挑“评论里提到的具体内容”，不写判断：差评是主观的，3 块 8 的羊杂嫌肉少不算坑
+REVIEW_KEYS = ("差评", "评论", "提及", "另收", "额外收", "只能", "只开到", "排队",
+               "偏酸", "缩水", "不符", "虚假", "拒", "自带", "限时", "称重", "加价")
+_LEAD = re.compile(r"^(个别|部分|多条|有|历史)?(差评|评论)(多次)?(提到|称|反映|指出|说|提及)?(过)?[：:，, ]*")
+
+
+def review_note(r: dict) -> str:
+    """从备注里抽出评论相关的句子，做成中性提示：只说评论讲了什么，不做褒贬结论。"""
+    src = "；".join(x for x in (_s(r.get("note")), _s(r.get("negative"))) if x)
+    if not src:
+        return ""
+    picked = []
+    for seg in re.split(r"[；;。：]", src):
+        seg = seg.strip()
+        if not seg or not any(k in seg for k in REVIEW_KEYS):
+            continue
+        while True:
+            m = _LEAD.match(seg)
+            if not m or m.end() == 0:
+                break
+            seg = seg[m.end():].strip()
+        if len(seg) >= 4 and seg not in picked:
+            picked.append(seg)
+    if not picked:
+        return ""
+    score = r.get("review_score")
+    head = f"评分 {score:g}；" if isinstance(score, (int, float)) else ""
+    return f"{head}评论提及：{'；'.join(picked)}"
+
+
 EXPIRY_SOON_DAYS = 3
 
 
@@ -936,6 +966,9 @@ def report_markdown(conn: sqlite3.Connection) -> str:
                 lines.append(f"  - 有效期：{r['status_reason']}")
             if r["negative"]:
                 lines.append(f"  - 提醒：{r['negative']}")
+            rv = review_note(r)
+            if rv:
+                lines.append(f"  - 评论：{rv}")
             share = r["share_url"] or ("https://www.douyin.com/search/" + quote(r["poi_name"]))
             lines.append(f"  - 链接：{share}")
         lines.append("")
@@ -1178,6 +1211,8 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         neg = f"<div class=\"warn\">提醒：{html.escape(r['negative'])}</div>" if r["negative"] else ""
         cx = changed_text(r)
         cxd = f"<div class=\"meta\">原文：{html.escape(cx)}</div>" if cx else ""
+        rv = review_note(r)
+        rvd = f"<div class=\"meta\">评论：{html.escape(rv)}</div>" if rv else ""
         share = r["share_url"] or ("https://www.douyin.com/search/" + quote(r["poi_name"]))
         kind = "团购页" if r["share_url"] else "抖音搜索"
         link = f"<div class=\"meta\"><a href=\"{html.escape(share)}\" style=\"color:var(--dim)\">{kind} · {html.escape(r['poi_name'])}</a></div>"
@@ -1186,7 +1221,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
             f"<div class=\"row\"><span class=\"name\">{html.escape(r['poi_name'])}{disc}</span>"
             f"<span class=\"price\">{price}</span></div>"
             f"<div class=\"meta\">{html.escape(r['product'])} · {html.escape(r['address'] or '')}</div>"
-            f"<div class=\"meta\">{html.escape(r['conditions'] or '')}</div>{cxd}{neg}{link}</div>"
+            f"<div class=\"meta\">{html.escape(r['conditions'] or '')}</div>{cxd}{rvd}{neg}{link}</div>"
         )
         copy_lines.append(f"{r['poi_name']}｜{r['product']}｜{price}{(' ' + r['discount']) if r['discount'] else ''}{('（' + pnote + '）') if pnote else ''}{('｜' + ct) if ct else ''}｜{r['address'] or ''}")
         if pn:

@@ -80,7 +80,9 @@ def fmt_row(r: dict) -> str:
            "changed_same": "内容更新", "unchanged": "既定", "cold": "基线"}.get(r.get("rank_label", ""), "")
     extra = "".join(f"〔{x}〕" for x in (store.presence_note(r), store.expiry_note(r)) if x)
     delta = f"｜{r['delta']}" if r.get("delta") and r.get("rank") == 1 else ""
-    return f"[{tag}] {r['poi_name']}{extra}｜{r['product']}｜{price}{disc}｜{r['address']}{delta}"
+    rv = store.review_note(r)
+    tail = f"｜{rv}" if rv else ""
+    return f"[{tag}] {r['poi_name']}{extra}｜{r['product']}｜{price}{disc}｜{r['address']}{delta}{tail}"
 
 
 def find_chrome() -> str | None:

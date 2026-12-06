@@ -64,6 +64,11 @@ def main():
     html = store.share_html(conn)
     check("页面含原文行", "原文：标题「早餐（30-40种）」" in html, "")
 
+    rv = store.review_note({"note": "评分4.2；个别差评提到西瓜偏酸；只开到 14:30",
+                            "review_score": 4.2, "negative": ""})
+    check("评论提示剥掉引导词", "评论提及：西瓜偏酸" in rv, rv)
+    check("评论提示只陈述不下结论", "别去" not in rv and "风险" not in rv and "坑" not in rv, rv)
+
     print("变更流水自检全部通过")
 
 
