@@ -312,11 +312,14 @@ def item_id_of(item: dict) -> str:
 
 
 def content_hash_of(item: dict) -> str:
+    """内容指纹只认"人看得出差别"的字段。
+
+    折扣、共省是派生字段，抓取时有时无（同一条今天给 8.1 折、明天不给），
+    把它们放进指纹会让整城条目天天"有变动"，所以只留标题、到手价、条件、起止日、负面。
+    """
     payload = {
         "product": _s(item.get("product")),
         "price": item.get("price"),
-        "discount": _s(item.get("discount")),
-        "saving": item.get("saving"),
         "conditions": _s(item.get("conditions")),
         "valid_from": _s(item.get("valid_from")),
         "valid_to": _s(item.get("valid_to")),
@@ -409,6 +412,16 @@ def _upsert(conn: sqlite3.Connection, item: dict, rank: int, ref_day: date) -> N
         item = dict(item, negative=prev.get("negative"))
     if item.get("review_score") is None and prev.get("review_score") is not None:
         item = dict(item, review_score=prev.get("review_score"))
+    # 同理，这次没回的字段一律不拿空值覆盖旧值：原价、折扣、条件、起止日、购买窗口、套餐名、备注、地址。
+    # 抓取接口时给时不给，覆盖一次就等于把上次好不容易抓到的信息抹掉（今天 15:00 那批就把原价、折扣、
+    # “购买后 2 天内可用”全抹了）。只有明确抓到新值才改。
+    keep = {}
+    for f in ("origin_price", "discount", "saving", "conditions", "valid_from", "valid_to",
+              "purchase_window_days", "product", "note", "address"):
+        if not _s(item.get(f)) and _s(prev.get(f)):
+            keep[f] = prev.get(f)
+    if keep:
+        item = dict(item, **keep)
     status, reason = evaluate_validity(item, ref_day)
     # 负面反馈只做提示、不剔除：状态照常 active，负面内容由 review_note 渲染成红字提示
     chash = content_hash_of(item)
@@ -454,8 +467,7 @@ def _upsert(conn: sqlite3.Connection, item: dict, rank: int, ref_day: date) -> N
     _log_changes(conn, iid, prev, item, ts)
 
 
-TRACK_FIELDS = ("address", "product", "price", "origin_price", "discount",
-                "conditions", "valid_from", "valid_to", "note", "negative", "review_score")
+TRACK_FIELDS = ("product", "price", "conditions", "valid_from", "valid_to", "negative", "review_score")
 FIELD_LABELS = {
     "address": "地址", "product": "标题", "price": "到手价", "origin_price": "划线原价",
     "discount": "折扣", "conditions": "条件", "valid_from": "开始日", "valid_to": "截止日",
@@ -688,8 +700,10 @@ def attach_prev_price(conn: sqlite3.Connection, rows: list[dict],
     """
     ref = (ref_day or today()).isoformat()
     for r in rows:
+        # 补录价（source='backfill'）是从旧日报倒推的，不是当天真抓到的，不能拿来当涨跌基准
         prev = conn.execute(
             "SELECT price FROM price_history WHERE item_id=? AND substr(seen_at,1,10) < ? "
+            "AND COALESCE(source,'ingest') <> 'backfill' "
             "ORDER BY seen_at DESC LIMIT 1", (r["id"], ref)).fetchone()
         pp = prev["price"] if prev else None
         if pp is None:
@@ -738,12 +752,20 @@ def attach_changes(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
 
 
 def changed_text(r: dict, max_len: int = 60) -> str:
-    """把变更流水写成“标题「旧」→「新」；条件「旧」→「新」”；价格写成“旧 → 新（涨/降 X 元）”。"""
+    """把变更流水写成“标题「旧」→「新」；条件「旧」→「新」”。
+
+    价格不在这里重复：上面 `change_tag` 已经写了“涨/降 X 元（旧 → 新）”，再写一遍只是噪音。
+    只有拿不到上一轮价格、`change_tag` 为空时才补一句“到手价 旧 → 新”。
+    """
     out = []
     for c in r.get("changes") or []:
+        if c["field"] not in TRACK_FIELDS:
+            continue
         lab = FIELD_LABELS.get(c["field"], c["field"])
         o, n = c["old_val"], c["new_val"]
-        if c["field"] in ("price", "origin_price"):
+        if c["field"] == "price":
+            if r.get("change_dir"):
+                continue
             try:
                 d = float(n) - float(o)
                 out.append(f"{lab} {o} → {n}（{'涨' if d > 0 else '降'} {abs(d):g} 元）")
