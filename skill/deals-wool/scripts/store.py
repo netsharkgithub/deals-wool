@@ -938,17 +938,19 @@ def report_markdown(conn: sqlite3.Connection) -> str:
             lines.append(f"- **{r['poi_name']}**｜{r['product']}｜{price}｜{expiry_note(r)}"
                          f"（截止 {r['valid_to'] or '未标注'}）")
         lines.append("")
-    for title, rank in [("今日新增", 0), ("有变动（价格/内容）", 1), ("与种子一致", 2)]:
-        group = [r for r in rows if r["rank"] == rank]
-        if not group:
-            continue
-        lines += [f"## {title}（{len(group)} 条）", ""]
-        for r in group:
+    # 与页面同口径：在售不切块，变动的排最前，其余按价格升序
+    on_sale = sorted(rows, key=lambda r: (0 if r["rank"] == 1 else 1,
+                                          r["price"] if r["price"] is not None else 1e9))
+    if on_sale:
+        lines += [f"## 在售（{len(on_sale)} 条）", ""]
+        for r in on_sale:
             price = f"{r['price']:g} 元" if r["price"] is not None else "—"
             pnote = price_note(r)
             price += f"（{pnote}）" if pnote else ""
             extra = f"，{r['discount']}" if r["discount"] else ""
             bait = "【引流价】" if is_bait(r, get_city(conn)) else ""
+            if _s(r.get("first_seen"))[:10] == today().isoformat():
+                bait += "【新】"
             pn = f"（{presence_note(r)}）" if presence_note(r) else ""
             lines.append(f"- {bait}**{r['poi_name']}**{pn}｜{r['product']}｜{price}{extra}｜{r['address']}")
             ct = change_tag(r)
@@ -1000,6 +1002,7 @@ h2.hot{color:var(--hot)}
 .deal.hot .price{color:var(--hot)}
 .tag.low{color:var(--accent);border-color:var(--accent)}
 .tag.up{color:var(--warn);border-color:var(--warn)}
+.tag.new{color:var(--accent);border-color:var(--accent)}
 """
 
 SHOT_JS = """<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
@@ -1160,7 +1163,6 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     bait = sorted([r for r in rows if r["id"] not in urgent_ids and is_bait(r, city)],
                   key=lambda r: (r["price"] if r["price"] is not None else 1e9))
     rest = [r for r in rows if r["id"] not in urgent_ids and not is_bait(r, city)]
-    groups = {0: "今日新增", 1: "价格/内容有变动", 2: "持续在售"}
     sub_note = note or (f"有效 {len(rows)} 条（含引流价 {len(bait)} 条·快到期 {len(urgent)} 条）")
     parts = [
         "<!doctype html><html lang=\"zh-CN\" data-canvas-width=\"760\" data-canvas-height=\"1580\"><head><meta charset=\"utf-8\">",
@@ -1184,6 +1186,8 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         pn = presence_note(r)
         if pn:
             disc += f"<span class=\"tag\">{html.escape(pn)}</span>"
+        if _s(r.get("first_seen"))[:10] == today().isoformat():
+            disc += "<span class=\"tag new\">新</span>"
         ct = change_tag(r)
         if ct:
             ccls = "up" if r.get("change_dir") == "up" else ("low" if r.get("change_dir") == "down" else "")
@@ -1231,13 +1235,14 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         for r in bait:
             emit(r, "deal hot")
 
-    for rank, title in groups.items():
-        group = [r for r in rest if r["rank"] == rank]
-        if not group:
-            continue
-        parts.append(f"<h2>{title}（{len(group)}）</h2>")
-        copy_lines.append(f"【{title}】")
-        for r in group:
+    # 在售不再按「新增/变动/常驻」切块：变动排最前（每日看点），其余按价格从低到高
+    on_sale = sorted(rest, key=lambda r: (0 if r["rank"] == 1 else 1,
+                                          r["price"] if r["price"] is not None else 1e9))
+    if on_sale:
+        parts.append(f"<h2>在售（{len(on_sale)}）</h2>")
+        parts.append("<p class=\"hint\">价格从低到高；标「变动」的排在前面，标「新」的是今天头一次出现。</p>")
+        copy_lines.append(f"【在售 {len(on_sale)} 条】")
+        for r in on_sale:
             emit(r)
 
     copy_text = "\n".join(copy_lines).strip()

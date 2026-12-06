@@ -92,7 +92,8 @@ def main():
 
     # 8. Markdown 日报
     md = store.report_markdown(conn)
-    check("日报含新增分组", "今日新增" in md or "与种子一致" in md)
+    check("日报含在售清单", "## 在售（" in md)
+    check("日报不再按新增/常驻切块", "今日新增" not in md and "与种子一致" not in md)
     conn.close()
 
     # 8.1 多城市：城市 slug、按城市建库、冷启动不标新增
