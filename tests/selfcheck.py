@@ -92,7 +92,7 @@ def main():
 
     # 8. Markdown 日报
     md = store.report_markdown(conn)
-    check("日报含在售清单", "## 在售（" in md)
+    check("日报含价格清单", "按到手价从低到高" in md)
     check("日报不再按新增/常驻切块", "今日新增" not in md and "与种子一致" not in md)
     conn.close()
 

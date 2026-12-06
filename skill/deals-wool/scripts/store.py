@@ -930,7 +930,7 @@ def report_markdown(conn: sqlite3.Connection) -> str:
     rows = [r for r in rows if r["id"] not in urgent_ids]
     # 未生效的一律不出现在日报里，到日由 validate_all 转 active 自然登榜
     lines = [f"# {get_city(conn)}薅羊毛日报（{today().isoformat()}）", "",
-             f"有效 {len(rows) + len(urgent)} 条｜快到期 {len(urgent)} 条", ""]
+             f"有效 {len(rows) + len(urgent)} 条" + (f"｜快到期 {len(urgent)} 条" if urgent else ""), ""]
     if urgent:
         lines += [f"## 快到期（{EXPIRY_SOON_DAYS} 天内，{len(urgent)} 条）", ""]
         for r in urgent:
@@ -942,7 +942,7 @@ def report_markdown(conn: sqlite3.Connection) -> str:
     on_sale = sorted(rows, key=lambda r: (0 if r["rank"] == 1 else 1,
                                           r["price"] if r["price"] is not None else 1e9))
     if on_sale:
-        lines += [f"## 在售（{len(on_sale)} 条）", ""]
+        lines += [f"按到手价从低到高，共 {len(on_sale)} 条。标【引流价】的是 1 元档／2.5 折内，标【变动】的排在前面。", ""]
         for r in on_sale:
             price = f"{r['price']:g} 元" if r["price"] is not None else "—"
             pnote = price_note(r)
@@ -997,6 +997,7 @@ h2{font-size:15px;margin:26px 0 10px;color:var(--accent);letter-spacing:.5px}
 .topbar button:active{background:rgba(88,194,106,.16)}
 .topbar button.ok{border-color:var(--dim);color:var(--dim)}
 h2.hot{color:var(--hot)}
+h2.plain{color:var(--dim);font-weight:400;font-size:13px;letter-spacing:0}
 .hint{color:var(--hint);font-size:12.5px;margin:-4px 0 12px}
 .deal.hot{border-color:var(--hotline);background:linear-gradient(180deg,var(--hotbg1),var(--hotbg2))}
 .deal.hot .price{color:var(--hot)}
@@ -1163,7 +1164,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     bait = sorted([r for r in rows if r["id"] not in urgent_ids and is_bait(r, city)],
                   key=lambda r: (r["price"] if r["price"] is not None else 1e9))
     rest = [r for r in rows if r["id"] not in urgent_ids and not is_bait(r, city)]
-    sub_note = note or (f"有效 {len(rows)} 条（含引流价 {len(bait)} 条·快到期 {len(urgent)} 条）")
+    sub_note = note or f"有效 {len(rows)} 条"
     parts = [
         "<!doctype html><html lang=\"zh-CN\" data-canvas-width=\"760\" data-canvas-height=\"1580\"><head><meta charset=\"utf-8\">",
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
@@ -1174,10 +1175,11 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     ]
     copy_lines: list[str] = [f"{city}今日羊毛 {today().isoformat()}（共 {len(rows)} 条有效）", ""]
 
-    def emit(r: dict, cls: str = "deal") -> None:
+    def emit(r: dict, cls: str = "deal", block: str = "") -> None:
+        # block 标出条目所在的置顶块：块标题已经说过的事，条目上不再重复标一遍
         price = f"{r['price']:g} 元" if r["price"] is not None else "—"
         disc = f"<span class=\"tag\">{html.escape(r['discount'])}</span>" if r["discount"] else ""
-        if is_bait(r, city):
+        if is_bait(r, city) and block != "bait":
             disc += "<span class=\"tag\">引流价</span>"
         pnote = price_note(r)
         if pnote:
@@ -1192,7 +1194,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         if ct:
             ccls = "up" if r.get("change_dir") == "up" else ("low" if r.get("change_dir") == "down" else "")
             disc += f"<span class=\"tag {ccls}\">{html.escape(ct)}</span>"
-        en = expiry_note(r)
+        en = expiry_note(r) if block != "urgent" else ""
         if en:
             disc += f"<span class=\"tag up\">{html.escape(en)}</span>"
         neg = ""
@@ -1226,22 +1228,23 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         parts.append("<p class=\"hint\">按截止日排的，越靠前越急。过期平台就下架，券也不会再出现在结算页。</p>")
         copy_lines.append("【快到期】")
         for r in urgent:
-            emit(r, "deal hot")
+            emit(r, "deal hot", "urgent")
 
     if bait:
         parts.append(f"<h2 class=\"hot\">引流价 · 力度最大先看这里（{len(bait)}）</h2>")
         parts.append("<p class=\"hint\">1 元档、折到 2.5 折以内的都在这。先看清：限不限单／限量、能不能叠加、是否必须搭配正价消费，这类价通常撑不过两周。</p>")
         copy_lines.append("【引流价·力度最大先看这里】")
         for r in bait:
-            emit(r, "deal hot")
+            emit(r, "deal hot", "bait")
 
     # 在售不再按「新增/变动/常驻」切块：变动排最前（每日看点），其余按价格从低到高
     on_sale = sorted(rest, key=lambda r: (0 if r["rank"] == 1 else 1,
                                           r["price"] if r["price"] is not None else 1e9))
     if on_sale:
-        parts.append(f"<h2>在售（{len(on_sale)}）</h2>")
-        parts.append("<p class=\"hint\">价格从低到高；标「变动」的排在前面，标「新」的是今天头一次出现。</p>")
-        copy_lines.append(f"【在售 {len(on_sale)} 条】")
+        # 全部条目本来就是在售，不需要"在售"这个分类名，只留一行排序说明当分界
+        parts.append(f"<h2 class=\"plain\">其余 {len(on_sale)} 条 · 按到手价从低到高</h2>")
+        parts.append("<p class=\"hint\">标「变动」的排在前面，标「新」的是今天头一次出现。</p>")
+        copy_lines.append(f"【其余 {len(on_sale)} 条·按到手价从低到高】")
         for r in on_sale:
             emit(r)
 
