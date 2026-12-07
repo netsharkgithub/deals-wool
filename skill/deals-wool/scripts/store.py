@@ -1358,6 +1358,7 @@ OIL_FULL_REDUCE = re.compile(r"满\s*(\d+(?:\.\d+)?)\s*元?\s*(?:减|立减|返|
 OIL_BUY_FOR = re.compile(r"(\d+(?:\.\d+)?)\s*元?\s*(?:购|买|换|抵)\s*(\d+(?:\.\d+)?)\s*元")
 OIL_RATE = re.compile(r"(\d+(?:\.\d+)?)\s*折")
 OIL_FACE = re.compile(r"(\d+(?:\.\d+)?)\s*元")
+OIL_LITER_PACK = re.compile(r"(\d+(?:\.\d+)?)\s*升")
 
 
 def oil_db_path(city: str) -> str:
@@ -1445,6 +1446,14 @@ def oil_parse_offer(product, price=None) -> dict:
             z = float(m.group(1))
             kind, rate = "rate", 10 / z
             note = f"{z:g} 折"
+    abs_unit = None
+    if not kind and price and float(price) > 0:
+        m = OIL_LITER_PACK.search(text)
+        if m and float(m.group(1)) > 0:
+            unit = float(price) / float(m.group(1))
+            if 3 <= unit <= 15:
+                abs_unit, kind = round(unit, 2), "abs"
+                note = f"{float(price):g} 元买 {float(m.group(1)):g} 升"
     if not kind and price and float(price) > 0:
         faces = [float(x) for x in OIL_FACE.findall(text)]
         if faces:
@@ -1457,7 +1466,7 @@ def oil_parse_offer(product, price=None) -> dict:
         grades = ["92"]
     elif "95" in text and "92" not in text:
         grades = ["95"]
-    return {"kind": kind, "rate": rate, "drop": drop, "note": note, "grades": grades}
+    return {"kind": kind, "rate": rate, "drop": drop, "abs": abs_unit, "note": note, "grades": grades}
 
 
 def oil_compute(items: list[dict], posted: dict) -> dict:
@@ -1482,7 +1491,12 @@ def oil_compute(items: list[dict], posted: dict) -> dict:
             base = posted.get("p" + g)
             if not base:
                 continue
-            pay = base - o["drop"] if o["kind"] == "drop" else base / o["rate"]
+            if o["kind"] == "drop":
+                pay = base - o["drop"]
+            elif o["kind"] == "abs":
+                pay = o["abs"]
+            else:
+                pay = base / o["rate"]
             pay = round(pay, 2)
             cand = {"name": name, "addr": (it.get("address") or "").strip(),
                     "pay": pay, "coupon": prod, "calc": o["note"]}
