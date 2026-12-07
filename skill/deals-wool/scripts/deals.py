@@ -378,7 +378,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["init", "ingest", "validate", "list", "report", "status", "share", "shot",
                                     "cities", "prune", "export", "import", "caption-gate", "add", "geo", "targets",
-                                    "doctor"])
+                                    "doctor", "oil"])
+    ap.add_argument("--posted92", type=float, default=None, help="oil：92# 挂牌价（元/升）")
+    ap.add_argument("--posted95", type=float, default=None, help="oil：95# 挂牌价（元/升）")
+    ap.add_argument("--posted-eff", default="", help="oil：挂牌价执行起始时间")
+    ap.add_argument("--posted-src", default="", help="oil：挂牌价来源")
+    ap.add_argument("--show", action="store_true", help="oil：只看今天那条")
     ap.add_argument("--city", default=store.DEFAULT_CITY)
     ap.add_argument("--items")
     ap.add_argument("--seed")
@@ -407,6 +412,32 @@ def main() -> None:
 
     if ns.cmd == "doctor":
         print(json.dumps(doctor(), ensure_ascii=False, indent=2))
+        return
+
+    if ns.cmd == "oil":
+        prov = store.OIL_PROVINCE.get(city, "")
+        if ns.posted92 is not None or ns.posted95 is not None:
+            rec = store.oil_set_posted(prov, ns.posted92, ns.posted95, ns.posted_eff, ns.posted_src)
+            print(json.dumps({"province": prov, "posted": rec}, ensure_ascii=False))
+            if not ns.items and not ns.show:
+                return
+        posted = store.oil_posted(prov)
+        if ns.items:
+            if not posted.get("p92") and not posted.get("p95"):
+                raise SystemExit("还没有挂牌价：先跑 oil --posted92 --posted95 --posted-eff <日期>")
+            items = load_items(ns.items)
+            res = store.oil_compute(items, posted)
+            print(json.dumps({"candidates": res["candidates"], "best": res["best"]},
+                             ensure_ascii=False, indent=1))
+            if res["best"]["92"] or res["best"]["95"]:
+                print(json.dumps(store.oil_save(city, posted, res, items), ensure_ascii=False))
+            else:
+                print("没有可折算的加油券，今天这一格不出现")
+            return
+        if ns.show:
+            print(json.dumps(store.oil_today(city) or {"note": "今天没有油价行"}, ensure_ascii=False, indent=1))
+            return
+        print(json.dumps({"province": prov, "posted": posted}, ensure_ascii=False))
         return
 
     if ns.cmd == "prune":

@@ -1002,6 +1002,9 @@ def report_markdown(conn: sqlite3.Connection) -> str:
     # 未生效的一律不出现在日报里，到日由 validate_all 转 active 自然登榜
     lines = [f"# {get_city(conn)}薅羊毛日报（{today().isoformat()}）", "",
              f"有效 {len(rows) + len(urgent)} 条" + (f"｜快到期 {len(urgent)} 条" if urgent else ""), ""]
+    md = oil_block_md(get_city(conn))
+    if md:
+        lines += [md, ""]
     if urgent:
         lines += [f"## 快到期（{EXPIRY_SOON_DAYS} 天内，{len(urgent)} 条）", ""]
         for r in urgent:
@@ -1075,6 +1078,13 @@ h2.plain{color:var(--dim);font-weight:400;font-size:13px;letter-spacing:0}
 .tag.low{color:var(--accent);border-color:var(--accent)}
 .tag.up{color:var(--warn);border-color:var(--warn)}
 .tag.new{color:var(--accent);border-color:var(--accent)}
+.oil{background:var(--card);border:1px solid var(--hotline);border-radius:12px;padding:13px 15px;margin:0 0 12px}
+.oil .row{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
+.oil .name{font-weight:600;font-size:15px;color:var(--hot)}
+.oil .price{font-weight:700;font-size:19px;color:var(--hot);white-space:nowrap}
+.oil .meta{color:var(--dim);font-size:12.5px;margin-top:5px}
+.oil .save{color:var(--accent);font-weight:600}
+.oil .tip{color:var(--dim);font-size:11.5px;margin-top:6px}
 """
 
 SHOT_JS = """<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
@@ -1246,6 +1256,13 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     ]
     copy_lines: list[str] = [f"{city}今日羊毛 {today().isoformat()}（共 {len(rows)} 条有效）", ""]
 
+    # 每日油价：只在当天抓到加油券时出现一格，抓不到就整格不显示（不留空、不报错）
+    oil_html, oil_copy = oil_block_html(city)
+    if oil_html:
+        parts.append(oil_html)
+        copy_lines.append(oil_copy)
+        copy_lines.append("")
+
     def emit(r: dict, cls: str = "deal", block: str = "") -> None:
         # block 标出条目所在的置顶块：块标题已经说过的事，条目上不再重复标一遍
         price = f"{r['price']:g} 元" if r["price"] is not None else "—"
@@ -1325,3 +1342,241 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
     parts.append(f"<pre id=\"copytext\" style=\"display:none\">{html.escape(copy_text)}</pre>")
     parts.append("<div class=\"foot\">数据来自抖音本地生活团购页，每日更新；价格、库存、活动规则以平台结算页为准。</div></div></body></html>")
     return "\n".join(parts)
+
+
+# ---- 每日最低油价（独立小库，不进 items 统计） ----------------------
+# 口径：抖音在售加油券里折算「每升实付价」最低的那一家，一天一条；挂牌价取自治区
+# 发改委最高零售价，用来把优惠力度显出来（挂牌 → 到手 → 省多少）。
+# 当天抓不到券就不写行，页面与长图整格不显示——不留空格、不报错。
+OIL_PROVINCE = {
+    "银川": "宁夏", "吴忠": "宁夏", "中卫": "宁夏", "固原": "宁夏",
+    "石嘴山": "宁夏", "灵武": "宁夏", "沧州": "河北", "献县": "河北",
+    "任丘": "河北", "泊头": "河北", "天津": "天津", "津南区": "天津",
+}
+OIL_LITER_DROP = re.compile(r"每升(?:直降|立减|优惠|降)\s*(\d+(?:\.\d+)?)\s*元")
+OIL_FULL_REDUCE = re.compile(r"满\s*(\d+(?:\.\d+)?)\s*元?\s*(?:减|立减|返|可用)\s*(\d+(?:\.\d+)?)")
+OIL_BUY_FOR = re.compile(r"(\d+(?:\.\d+)?)\s*元?\s*(?:购|买|换|抵)\s*(\d+(?:\.\d+)?)\s*元")
+OIL_RATE = re.compile(r"(\d+(?:\.\d+)?)\s*折")
+OIL_FACE = re.compile(r"(\d+(?:\.\d+)?)\s*元")
+
+
+def oil_db_path(city: str) -> str:
+    env = os.environ.get("DEALS_OIL_DB")
+    if env:
+        return env
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(root, "data", f"oil-{city_slug(city)}.db")
+
+
+def _oil_connect(path: str) -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""CREATE TABLE IF NOT EXISTS oil_daily(
+        day TEXT PRIMARY KEY, province TEXT, posted92 REAL, posted95 REAL,
+        posted_eff TEXT, posted_src TEXT,
+        s92_name TEXT, s92_addr TEXT, s92_pay REAL, s92_coupon TEXT, s92_calc TEXT,
+        s95_name TEXT, s95_addr TEXT, s95_pay REAL, s95_coupon TEXT, s95_calc TEXT,
+        candidates INTEGER, raw TEXT, fetched_at TEXT)""")
+    conn.commit()
+    return conn
+
+
+def _posted_path() -> str:
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(root, "data", "oil-posted.json")
+
+
+def oil_posted(province: str) -> dict:
+    p = _posted_path()
+    if not os.path.exists(p):
+        return {}
+    try:
+        with open(p, encoding="utf-8") as f:
+            return (json.load(f) or {}).get(province, {})
+    except Exception:
+        return {}
+
+
+def oil_set_posted(province: str, p92=None, p95=None, eff="", src="") -> dict:
+    p = _posted_path()
+    data = {}
+    if os.path.exists(p):
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f) or {}
+        except Exception:
+            data = {}
+    cur = data.get(province, {})
+    rec = {"p92": p92 if p92 is not None else cur.get("p92"),
+           "p95": p95 if p95 is not None else cur.get("p95"),
+           "eff": eff or cur.get("eff", ""),
+           "src": src or cur.get("src", "")}
+    data[province] = rec
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    return rec
+
+
+def oil_parse_offer(product, price=None) -> dict:
+    """把一张加油券折成「每升实付」系数。kind=rate 时 每升价=挂牌/rate；kind=drop 时 =挂牌-drop。"""
+    text = "" if product is None else str(product)
+    kind, rate, drop, note = "", None, None, ""
+    m = OIL_LITER_DROP.search(text)
+    if m:
+        kind, drop = "drop", float(m.group(1))
+        note = f"每升直降 {drop:g} 元"
+    if not kind:
+        m = OIL_BUY_FOR.search(text)
+        if m and float(m.group(1)) > 0 and float(m.group(2)) > float(m.group(1)):
+            a, b = float(m.group(1)), float(m.group(2))
+            kind, rate = "rate", b / a
+            note = f"按加满 {a:g} 元计"
+    if not kind:
+        m = OIL_FULL_REDUCE.search(text)
+        if m and float(m.group(1)) > float(m.group(2)) > 0:
+            a, b = float(m.group(1)), float(m.group(2))
+            kind, rate = "rate", a / (a - b)
+            note = f"按加满 {a:g} 元计"
+    if not kind:
+        m = OIL_RATE.search(text)
+        if m and 0 < float(m.group(1)) < 10:
+            z = float(m.group(1))
+            kind, rate = "rate", 10 / z
+            note = f"{z:g} 折"
+    if not kind and price and float(price) > 0:
+        faces = [float(x) for x in OIL_FACE.findall(text)]
+        if faces:
+            face = max(faces)
+            if face > float(price):
+                kind, rate = "rate", face / float(price)
+                note = f"按加满 {face:g} 元计"
+    grades = ["92", "95"]
+    if "92" in text and "95" not in text:
+        grades = ["92"]
+    elif "95" in text and "92" not in text:
+        grades = ["95"]
+    return {"kind": kind, "rate": rate, "drop": drop, "note": note, "grades": grades}
+
+
+def oil_compute(items: list[dict], posted: dict) -> dict:
+    """在一批加油券里，给 92# / 95# 各挑「每升实付最低」的那一家。"""
+    best = {"92": None, "95": None}
+    n = 0
+    for it in items:
+        name = (it.get("poi_name") or it.get("name") or "").strip()
+        prod = it.get("product") or it.get("title") or it.get("desc") or ""
+        price = it.get("price")
+        try:
+            price = float(price) if price is not None else None
+        except (TypeError, ValueError):
+            price = None
+        if not name:
+            continue
+        o = oil_parse_offer(prod, price)
+        if not o["kind"]:
+            continue
+        n += 1
+        for g in o["grades"]:
+            base = posted.get("p" + g)
+            if not base:
+                continue
+            pay = base - o["drop"] if o["kind"] == "drop" else base / o["rate"]
+            pay = round(pay, 2)
+            cand = {"name": name, "addr": (it.get("address") or "").strip(),
+                    "pay": pay, "coupon": prod, "calc": o["note"]}
+            if best[g] is None or pay < best[g]["pay"]:
+                best[g] = cand
+    return {"best": best, "candidates": n}
+
+
+def oil_save(city: str, posted: dict, res: dict, raw_items=None, day: str = "") -> dict:
+    day = day or today().isoformat()
+    prov = OIL_PROVINCE.get(city, "")
+    path = oil_db_path(city)
+    b = res["best"]
+    c = _oil_connect(path)
+    c.execute("DELETE FROM oil_daily WHERE day=?", (day,))
+    c.execute("""INSERT INTO oil_daily (day, province, posted92, posted95, posted_eff, posted_src,
+        s92_name, s92_addr, s92_pay, s92_coupon, s92_calc,
+        s95_name, s95_addr, s95_pay, s95_coupon, s95_calc, candidates, raw, fetched_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (day, prov, posted.get("p92"), posted.get("p95"), posted.get("eff", ""),
+               posted.get("src", ""),
+               (b["92"] or {}).get("name"), (b["92"] or {}).get("addr"), (b["92"] or {}).get("pay"),
+               (b["92"] or {}).get("coupon"), (b["92"] or {}).get("calc"),
+               (b["95"] or {}).get("name"), (b["95"] or {}).get("addr"), (b["95"] or {}).get("pay"),
+               (b["95"] or {}).get("coupon"), (b["95"] or {}).get("calc"),
+               res["candidates"], json.dumps(raw_items or [], ensure_ascii=False), now_iso()))
+    c.commit()
+    c.close()
+    return {"db": path, "day": day, "candidates": res["candidates"],
+            "have92": bool(b["92"]), "have95": bool(b["95"])}
+
+
+def oil_today(city: str) -> dict | None:
+    """只认当天的行：抓不到就没行，页面整格不显示。"""
+    path = oil_db_path(city)
+    if not os.path.exists(path):
+        return None
+    try:
+        c = _oil_connect(path)
+        r = c.execute("SELECT * FROM oil_daily WHERE day=? LIMIT 1",
+                      (today().isoformat(),)).fetchone()
+        c.close()
+    except Exception:
+        return None
+    return dict(r) if r else None
+
+
+def oil_block_html(city: str) -> tuple[str, str]:
+    """页面顶部那一格；返回 (html, 复制用纯文本)。没有当天数据就返回空串。"""
+    row = oil_today(city)
+    if not row:
+        return "", ""
+    grades = [(g, row.get("posted" + g), row.get("s%s_pay" % g)) for g in ("92", "95")]
+    grades = [(g, b, p) for g, b, p in grades if b and p is not None]
+    if not grades:
+        return "", ""
+    head = min(grades, key=lambda x: x[2])
+    body, copy, prev = [], [], None
+    for g, base, pay in grades:
+        nm = row.get("s%s_name" % g) or ""
+        ad = row.get("s%s_addr" % g) or ""
+        cp = row.get("s%s_coupon" % g) or ""
+        cl = row.get("s%s_calc" % g) or ""
+        body.append(
+            f"<div class=\"meta\">{g}# 挂牌 {base:g} → 到手 "
+            f"<span class=\"save\">{pay:g}</span> 元/升，每升省 {base - pay:.2f}"
+            f"（约 {pay / base * 10:.1f} 折）</div>")
+        if (nm, ad, cp) != prev:
+            body.append(
+                f"<div class=\"meta\">{html.escape(nm)}{(' · ' + html.escape(ad)) if ad else ''}"
+                f"｜抖音券 {html.escape(cp)}{('（' + html.escape(cl) + '）') if cl else ''} · "
+                f"<a href=\"https://www.douyin.com/search/{quote(nm)}\" style=\"color:var(--dim)\">抖音搜索</a></div>")
+            prev = (nm, ad, cp)
+        copy.append(f"今日最低油价｜{g}# 挂牌 {base:g} → 到手 {pay:g} 元/升（省 {base - pay:.2f}，"
+                    f"约 {pay / base * 10:.1f} 折）｜{nm}{('（' + ad + '）') if ad else ''}｜抖音券 {cp}")
+    eff = row.get("posted_eff") or ""
+    tip = ("<div class=\"tip\">抖音在售券折算的每升实付，不是全城最低价；"
+           f"挂牌价取自治区发改委最高零售价{('，' + html.escape(eff) + ' 起执行') if eff else ''}。</div>")
+    out = (f"<div class=\"oil\"><div class=\"row\"><span class=\"name\">今日最低油价</span>"
+           f"<span class=\"price\">{head[2]:g} 元/升</span></div>"
+           + "".join(body) + tip + "</div>")
+    return out, "\n".join(copy)
+
+
+def oil_block_md(city: str) -> str:
+    row = oil_today(city)
+    if not row:
+        return ""
+    out = []
+    for g in ("92", "95"):
+        base, pay = row.get("posted" + g), row.get("s%s_pay" % g)
+        if not base or pay is None:
+            continue
+        out.append(f"- **今日最低油价 {g}#**：挂牌 {base:g} → 到手 {pay:g} 元/升"
+                   f"（每升省 {base - pay:.2f}，约 {pay / base * 10:.1f} 折）"
+                   f"｜{row.get('s%s_name' % g) or ''}｜{row.get('s%s_coupon' % g) or ''}")
+    return "\n".join(out)
