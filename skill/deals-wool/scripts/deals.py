@@ -171,17 +171,29 @@ def compact_html(conn: sqlite3.Connection, n: int) -> tuple[str, int, int]:
     for r in bait[:4]:
         if r["id"] not in seen:
             picks.append(r); seen.add(r["id"])
-    # 变动的排最前（涨/跌/内容更新是每日看点，得让标记露脸），其次今日新增、常驻
-    for rank in (1, 0, 2):
-        if len(picks) >= n:
-            break
-        for r in conn.execute(
-                "SELECT * FROM items WHERE status='active' AND rank=? ORDER BY price ASC", (rank,)):
-            r = dict(r)
+    # 其余按品类桶轮转取：先把每个桶最便宜的一条放进去，再按桶补齐，
+    # 免得 12 条配额全被吃喝占满、洗浴洗车一条都看不见。桶内已按到手价升序。
+    all_rows = [dict(r) for r in conn.execute("SELECT * FROM items WHERE status='active'")]
+    city = store.get_city(conn)
+    goods = [r for r in all_rows if not store.is_voucher(r) and not store.is_bait(r, city)]
+    buckets = store.group_buckets(goods)
+    order = list(buckets.keys())
+    idx = {b: 0 for b in order}
+    while len(picks) < n and order:
+        added = False
+        for b in order:
             if len(picks) >= n:
                 break
-            if r["id"] not in seen:
-                picks.append(r); seen.add(r["id"])
+            items = buckets[b]
+            i = idx[b]
+            while i < len(items) and items[i]["id"] in seen:
+                i += 1
+            if i < len(items):
+                picks.append(items[i]); seen.add(items[i]["id"]); added = True
+                i += 1
+            idx[b] = i
+        if not added:
+            break
     picks = picks[:n]
     db = os.path.join(DATA_DIR, f".tmp-compact-{store.city_slug(store.get_city(conn))}.db")
     if os.path.exists(db):
@@ -194,7 +206,8 @@ def compact_html(conn: sqlite3.Connection, n: int) -> tuple[str, int, int]:
                % ",".join("?" * len(ids)), ids)
     cc.commit()
     note = f"精选 {len(ids)} 条 · 全量 {total} 条见页面"
-    html_text = store.share_html(cc, note=note)
+    # 长图必须全展开：折叠状态截出来只有一排标题
+    html_text = store.share_html(cc, note=note, expand_all=True)
     cc.close()
     os.remove(db)
     out = os.path.join(REPORT_DIR, f".compact-{store.city_slug(store.get_city(conn))}.html")

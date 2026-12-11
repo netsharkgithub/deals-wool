@@ -40,6 +40,82 @@ DEFAULT_CITY = "银川"
 BAIT_BASE = {"max_price": 3.0, "max_discount": 2.5}  # 引流价全局默认阈值
 BAIT_OVERRIDES = {}                                 # 按 slug 覆盖，如 {"guyuan": {...}}
 
+# ---- 品类分桶 ------------------------------------------------------
+# 薅羊毛看的是"少掏钱"，所以桶内按到手价升序；跨品类不硬比（洗浴 11 元 vs 面粉 38 元没有可比性）。
+BUCKET_ORDER = ["火锅自助", "快餐小吃", "正餐宴请", "超市米面油",
+                "洗浴汗蒸", "洗车汽车", "丽人", "亲子景区", "其他"]
+BUCKET_BY_CATEGORY = {
+    "火锅": "火锅自助", "自助火锅": "火锅自助", "火锅鸡": "火锅自助", "烤鱼": "火锅自助",
+    "快餐": "快餐小吃", "卤味": "快餐小吃", "米线": "快餐小吃", "早餐": "快餐小吃",
+    "餐饮": "正餐宴请", "湘菜": "正餐宴请", "家常菜": "正餐宴请",
+    "商超": "超市米面油", "生鲜": "超市米面油", "粮油": "超市米面油",
+    "洗浴": "洗浴汗蒸", "汽车": "洗车汽车", "丽人": "丽人",
+    "亲子": "亲子景区", "景区": "亲子景区",
+}
+# category 里"餐饮"是个大杂烩，用商品名再细分一层
+_DINING_HOTPOT = re.compile(r"自助|火锅|涮|烤肉|串串|冒菜|铁锅|焖锅")
+_DINING_FAST = re.compile(r"米线|面|粉|包子|早点|早餐|汉堡|麻辣烫|卤|水饺|馄饨|炒饭|盖饭|肉夹|粥")
+FACE_RE = re.compile(r"([\d.]+)\s*元\s*(?:代金券|通用券|储值券|加油券|汽油券|券)")
+
+
+def bucket_of(row: dict) -> str:
+    """把 category 归到 9 个桶之一（吃喝再按商品名拆火锅／快餐／正餐）。"""
+    cat = _s(row.get("category"))
+    b = BUCKET_BY_CATEGORY.get(cat, "其他")
+    if b == "正餐宴请":
+        t = _s(row.get("product")) + _s(row.get("poi_name"))
+        if _DINING_HOTPOT.search(t):
+            b = "火锅自助"
+        elif _DINING_FAST.search(t):
+            b = "快餐小吃"
+    return b
+
+
+def is_voucher(row: dict) -> bool:
+    """面额券／储值券：到手价接近面额（≥85%），本质是买卡，不是商品价。
+    挂着具体商品的券（如"26元代金券｜鸡蛋一盘"到手 14.8）仍当商品算。"""
+    p = _s(row.get("product"))
+    if re.search(r"储值|充值", p):
+        return True
+    face = FACE_RE.search(p)
+    if not face:
+        return False
+    price = row.get("price")
+    if price is None:
+        return True
+    try:
+        f = float(face.group(1))
+    except ValueError:
+        return False
+    return f > 0 and float(price) / f >= 0.85
+
+
+def _disc_rank(row: dict) -> float:
+    """折扣力度：4 折 → 4.0，越小越狠；没写折的排后。"""
+    m = re.match(r"([\d.]+)\s*折", _s(row.get("discount")))
+    try:
+        return float(m.group(1)) if m else 99.0
+    except ValueError:
+        return 99.0
+
+
+def _price_key(row: dict) -> float:
+    p = row.get("price")
+    return float(p) if p is not None else 1e9
+
+
+def sort_bucket(rows: list[dict]) -> list[dict]:
+    """桶内排序：到手价升序 → 折扣更狠 → 评分更高。"""
+    return sorted(rows, key=lambda r: (_price_key(r), _disc_rank(r), -(r.get("review_score") or 0)))
+
+
+def group_buckets(rows: list[dict]) -> dict:
+    """按桶分组，桶内已排好序。返回 {桶名: [条目...]}，按 BUCKET_ORDER 顺序。"""
+    g: dict = {}
+    for r in rows:
+        g.setdefault(bucket_of(r), []).append(r)
+    return {b: sort_bucket(g[b]) for b in BUCKET_ORDER if b in g}
+
 
 def _city_clean(city) -> str:
     c = "" if city is None else str(city).strip()
@@ -1012,12 +1088,15 @@ def report_markdown(conn: sqlite3.Connection) -> str:
             lines.append(f"- **{r['poi_name']}**｜{r['product']}｜{price}｜{expiry_note(r)}"
                          f"（截止 {r['valid_to'] or '未标注'}）")
         lines.append("")
-    # 与页面同口径：在售不切块，变动的排最前，其余按价格升序
-    on_sale = sorted(rows, key=lambda r: (0 if r["rank"] == 1 else 1,
-                                          r["price"] if r["price"] is not None else 1e9))
-    if on_sale:
-        lines += [f"按到手价从低到高，共 {len(on_sale)} 条。标【引流价】的是 1 元档／2.5 折内，标【变动】的排在前面。", ""]
-        for r in on_sale:
+    # 与页面同口径：分品类桶、桶内按到手价升序；面额券单列，不参与到手价排行
+    vouchers = [r for r in rows if is_voucher(r)]
+    buckets = group_buckets([r for r in rows if not is_voucher(r)])
+    total_goods = sum(len(v) for v in buckets.values())
+    if buckets:
+        lines += [f"共 {total_goods} 条，按品类分桶、桶内到手价从低到高。标【引流价】的是 1 元档／2.5 折内，标【新】的是今天头一次出现。", ""]
+    for name, items in buckets.items():
+        lines += [f"## {name}（{len(items)}）", ""]
+        for r in items:
             price = f"{r['price']:g} 元" if r["price"] is not None else "—"
             pnote = price_note(r)
             price += f"（{pnote}）" if pnote else ""
@@ -1043,6 +1122,14 @@ def report_markdown(conn: sqlite3.Connection) -> str:
                 lines.append(f"  - 评论：{rv}")
             share = r["share_url"] or ("https://www.douyin.com/search/" + quote(r["poi_name"]))
             lines.append(f"  - 链接：{share}")
+        lines.append("")
+    if vouchers:
+        lines += [f"## 面额券（{len(vouchers)}）", "",
+                  "到手价接近面额（9 折上下），本质是买卡／充值，不是商品价，不参与上面的到手价排行。", ""]
+        for r in sorted(vouchers, key=lambda r: (_disc_rank(r), _price_key(r))):
+            price = f"{r['price']:g} 元" if r["price"] is not None else "—"
+            extra = f"，{r['discount']}" if r["discount"] else ""
+            lines.append(f"- **{r['poi_name']}**｜{r['product']}｜{price}{extra}｜{r['address']}")
         lines.append("")
     return "\n".join(lines)
 
@@ -1072,6 +1159,20 @@ h2{font-size:15px;margin:26px 0 10px;color:var(--accent);letter-spacing:.5px}
 .topbar button.ok{border-color:var(--dim);color:var(--dim)}
 h2.hot{color:var(--hot)}
 h2.plain{color:var(--dim);font-weight:400;font-size:13px;letter-spacing:0}
+.cnt{color:var(--dim);font-size:11.5px;font-weight:400;letter-spacing:0;white-space:nowrap}
+details.fold{margin:26px 0 10px}
+details.fold>summary{cursor:pointer;list-style:none;display:flex;align-items:baseline;justify-content:space-between;gap:10px;padding:9px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+details.fold>summary::-webkit-details-marker{display:none}
+details.fold>summary>h2{margin:0}
+details.fold[open]>summary{border-radius:10px 10px 0 0;border-bottom-color:transparent}
+.t-unfold{display:none}
+details[open] .t-fold{display:none}
+details[open] .t-unfold{display:inline}
+details.fold.oilfold{margin:0 0 12px}
+details.fold.oilfold>summary{border:1px solid var(--hotline);border-radius:12px;background:var(--card);padding:12px 15px}
+details.fold.oilfold[open]>summary{border-radius:12px 12px 0 0;border-bottom-color:transparent}
+.oilfold .oilk{font-weight:600;font-size:15px;color:var(--hot)}
+.oilfold .oilp{font-weight:700;font-size:19px;color:var(--hot);white-space:nowrap}
 .hint{color:var(--hint);font-size:12.5px;margin:-4px 0 12px}
 .deal.hot{border-color:var(--hotline);background:linear-gradient(180deg,var(--hotbg1),var(--hotbg2))}
 .deal.hot .price{color:var(--hot)}
@@ -1079,6 +1180,7 @@ h2.plain{color:var(--dim);font-weight:400;font-size:13px;letter-spacing:0}
 .tag.up{color:var(--warn);border-color:var(--warn)}
 .tag.new{color:var(--accent);border-color:var(--accent)}
 .oil{background:var(--card);border:1px solid var(--hotline);border-radius:12px;padding:13px 15px;margin:0 0 12px}
+.oilfold .oil{border-radius:0 0 12px 12px;border-top:none;margin:0}
 .oil .row{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
 .oil .name{font-weight:600;font-size:15px;color:var(--hot)}
 .oil .price{font-weight:700;font-size:19px;color:var(--hot);white-space:nowrap}
@@ -1211,6 +1313,8 @@ window.dealsToggleTheme=function(){var next=cur()==='light'?'dark':'light';
  document.documentElement.dataset.theme=next;try{localStorage.setItem('deals-theme',next);}catch(e){}label();};
 document.addEventListener('DOMContentLoaded',label);
 try{matchMedia('(prefers-color-scheme: light)').addEventListener('change',label);}catch(e){}
+window.dealsFoldAll=function(open){var ns=document.querySelectorAll('details.fold');
+ for(var i=0;i<ns.length;i++){ns[i].open=!!open;}};
 })();
 </script>"""
 
@@ -1228,7 +1332,8 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "-", text.encode("ascii", "ignore").decode())[:24].strip("-") or "deal"
 
 
-def share_html(conn: sqlite3.Connection, note: str = "") -> str:
+def share_html(conn: sqlite3.Connection, note: str = "", expand_all: bool = False) -> str:
+    """expand_all=True 时所有块展开（长图截图用，避免拍成一片折叠标题）。"""
     city = get_city(conn)
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM items WHERE status='active' ORDER BY rank ASC, price ASC")]
@@ -1250,18 +1355,23 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         "<!doctype html><html lang=\"zh-CN\" data-canvas-width=\"760\" data-canvas-height=\"1580\"><head><meta charset=\"utf-8\">",
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
         f"<title>{city}薅羊毛日报 {today().isoformat()}</title><style>{SHARE_CSS}</style>{THEME_JS}</head><body><div class=\"wrap\">",
-        "<div class=\"topbar\"><button id=\"thbtn\" type=\"button\" onclick=\"dealsToggleTheme()\">浅色</button></div>",
+        "<div class=\"topbar\"><button type=\"button\" onclick=\"dealsFoldAll(true)\">全部展开</button>"
+        "<button type=\"button\" onclick=\"dealsFoldAll(false)\">全部收起</button>"
+        "<button id=\"thbtn\" type=\"button\" onclick=\"dealsToggleTheme()\">浅色</button></div>",
         f"<h1>{city}今日羊毛｜{today().isoformat()}</h1>",
         f"<p class=\"sub\">{html.escape(sub_note)}　价格为团购页到手价，结算页实付为准</p>",
     ]
     copy_lines: list[str] = [f"{city}今日羊毛 {today().isoformat()}（共 {len(rows)} 条有效）", ""]
 
     # 每日油价：只在当天抓到加油券时出现一格，抓不到就整格不显示（不留空、不报错）
-    oil_html, oil_copy = oil_block_html(city)
+    oil_html, oil_copy = oil_block_html(city, fold=not expand_all)
     if oil_html:
         parts.append(oil_html)
         copy_lines.append(oil_copy)
         copy_lines.append("")
+
+    COLLAPSE_OVER = 5   # 超过 5 条的块默认折叠，点标题展开；长图模式强制全开
+    sink: list[str] = parts
 
     def emit(r: dict, cls: str = "deal", block: str = "") -> None:
         # block 标出条目所在的置顶块：块标题已经说过的事，条目上不再重复标一遍
@@ -1295,7 +1405,7 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
         su = r["share_url"] or ""
         kind = "抖音搜索" if (not su or "/search/" in su) else "团购页"
         link = f"<div class=\"meta\"><a href=\"{html.escape(share)}\" style=\"color:var(--dim)\">{kind} · {html.escape(r['poi_name'])}</a></div>"
-        parts.append(
+        sink.append(
             f"<div class=\"{cls}\" id=\"deal-{html.escape(_slug(r['poi_name']))}\">"
             f"<div class=\"row\"><span class=\"name\">{html.escape(r['poi_name'])}{disc}</span>"
             f"<span class=\"price\">{price}</span></div>"
@@ -1313,30 +1423,68 @@ def share_html(conn: sqlite3.Connection, note: str = "") -> str:
             copy_lines.append(f"　原文：{cx}")
         copy_lines.append("")
 
+    def section(title: str, hint: str, items: list, cls: str = "deal",
+                block: str = "", copy_label: str = "", open_default: bool = False) -> None:
+        """渲染一个块。expand_all=False 时所有块一律套 <details class="fold">，默认收起
+        （open_default=True 的那一格除外）；expand_all=True（长图截图）全展开、不出现 details。"""
+        nonlocal sink
+        sink = []
+        if copy_label:
+            copy_lines.append(copy_label)
+        for r in items:
+            emit(r, cls, block)
+        body = "".join(sink)
+        hint_html = f"<p class=\"hint\">{hint}</p>" if hint else ""
+        if expand_all:
+            parts.append(f"{title}<span class=\"cnt\">{len(items)} 条</span>{hint_html}{body}")
+        else:
+            op = " open" if open_default else ""
+            parts.append(
+                f"<details class=\"fold\"{op}><summary>{title}"
+                f"<span class=\"cnt\"><span class=\"t-fold\">{len(items)} 条 · 展开 ▾</span>"
+                f"<span class=\"t-unfold\">{len(items)} 条 · 收起 ▴</span></span>"
+                f"</summary>{hint_html}{body}</details>")
+        sink = parts
+
     if urgent:
-        parts.append(f"<h2 class=\"hot\">快到期 · {EXPIRY_SOON_DAYS} 天内结束（{len(urgent)}）</h2>")
-        parts.append("<p class=\"hint\">按截止日排的，越靠前越急。过期平台就下架，券也不会再出现在结算页。</p>")
-        copy_lines.append("【快到期】")
-        for r in urgent:
-            emit(r, "deal hot", "urgent")
+        section(f"<h2 class=\"hot\">快到期 · {EXPIRY_SOON_DAYS} 天内结束</h2>",
+                "按截止日排的，越靠前越急。过期平台就下架，券也不会再出现在结算页。",
+                urgent, "deal hot", "urgent", "【快到期】")
 
     if bait:
-        parts.append(f"<h2 class=\"hot\">引流价 · 力度最大先看这里（{len(bait)}）</h2>")
-        parts.append("<p class=\"hint\">1 元档、折到 2.5 折以内的都在这。先看清：限不限单／限量、能不能叠加、是否必须搭配正价消费，这类价通常撑不过两周。</p>")
-        copy_lines.append("【引流价·力度最大先看这里】")
-        for r in bait:
-            emit(r, "deal hot", "bait")
+        section("<h2 class=\"hot\">引流价 · 力度最大先看这里</h2>",
+                "1 元档、折到 2.5 折以内的都在这。先看清：限不限单／限量、能不能叠加、是否必须搭配正价消费，这类价通常撑不过两周。",
+                bait, "deal hot", "bait", "【引流价·力度最大先看这里】")
 
-    # 在售不再按「新增/变动/常驻」切块：变动排最前（每日看点），其余按价格从低到高
-    on_sale = sorted(rest, key=lambda r: (0 if r["rank"] == 1 else 1,
-                                          r["price"] if r["price"] is not None else 1e9))
-    if on_sale:
-        # 全部条目本来就是在售，不需要"在售"这个分类名，只留一行排序说明当分界
-        parts.append(f"<h2 class=\"plain\">其余 {len(on_sale)} 条 · 按到手价从低到高</h2>")
-        parts.append("<p class=\"hint\">标「变动」的排在前面，标「新」的是今天头一次出现。</p>")
-        copy_lines.append(f"【其余 {len(on_sale)} 条·按到手价从低到高】")
-        for r in on_sale:
-            emit(r)
+    # 其余条目：薅羊毛看"少掏钱"，所以分品类桶、桶内按到手价升序；跨品类不硬比。
+    # 面额券单列：到手价接近面额，是买卡不是买货，混进来会把真实低价挤下去。
+    vouchers = [r for r in rest if is_voucher(r)]
+    goods = [r for r in rest if not is_voucher(r)]
+    buckets = group_buckets(goods)
+    # 顶部三条取"三个大类各自最便宜的一条"，不按桶名顺序取，否则前三条全被吃喝占满
+    TOP_FAMILIES = [("火锅自助", "快餐小吃", "正餐宴请"), ("超市米面油",), ("洗浴汗蒸",)]
+    top3 = []
+    for fam in TOP_FAMILIES:
+        pool = [r for b in fam for r in buckets.get(b, [])]
+        if pool:
+            top3.append(sort_bucket(pool)[0])
+    top_ids = {r["id"] for r in top3}
+    if top3:
+        section("<h2 class=\"hot\">今日三类最低价</h2>",
+                "吃喝、超市、洗浴各一条最便宜的当入口，省得翻。要看别的品类往下找对应的桶。",
+                top3, "deal hot", "top", "【今日三类最低价】", open_default=True)
+    for name, items in buckets.items():
+        items = [r for r in items if r["id"] not in top_ids]
+        if not items:
+            continue
+        section(f"<h2 class=\"plain\">{name} · 按到手价从低到高</h2>",
+                "同一品类里到手价越低越靠前；折扣只是标签，用来看这条便宜得真不真。",
+                items, "deal", "", f"【{name}·按到手价从低到高】")
+    if vouchers:
+        vouchers = sorted(vouchers, key=lambda r: (_disc_rank(r), _price_key(r)))
+        section("<h2 class=\"plain\">面额券 · 按折扣力度</h2>",
+                "这类要先按面额充值／买卡，到手价接近面额（9 折上下），不是商品价，单独放这里，不参与上面的到手价排行。",
+                vouchers, "deal voucher", "voucher", "【面额券·按折扣力度】")
 
     copy_text = "\n".join(copy_lines).strip()
     parts.append(f"<pre id=\"copytext\" style=\"display:none\">{html.escape(copy_text)}</pre>")
@@ -1544,8 +1692,9 @@ def oil_today(city: str) -> dict | None:
     return dict(r) if r else None
 
 
-def oil_block_html(city: str) -> tuple[str, str]:
-    """页面顶部那一格；返回 (html, 复制用纯文本)。没有当天数据就返回空串。"""
+def oil_block_html(city: str, fold: bool = True) -> tuple[str, str]:
+    """页面顶部那一格；返回 (html, 复制用纯文本)。没有当天数据就返回空串。
+    fold=True 时整格包进 <details class="fold oilfold" open>（默认展开）；长图走 fold=False，不留 details。"""
     row = oil_today(city)
     if not row:
         return "", ""
@@ -1575,9 +1724,17 @@ def oil_block_html(city: str) -> tuple[str, str]:
     eff = row.get("posted_eff") or ""
     tip = ("<div class=\"tip\">抖音在售券折算的每升实付，不是全城最低价；"
            f"挂牌价取自治区发改委最高零售价{('，' + html.escape(eff) + ' 起执行') if eff else ''}。</div>")
+    inner = "".join(body) + tip
+    if fold:
+        # 折叠态：标题与「到手价」都搬到 summary 上，卡片体里不再重复一遍
+        out = (f"<details class=\"fold oilfold\" open><summary>"
+               f"<span class=\"oilk\">今日最低油价</span>"
+               f"<span class=\"oilp\"><span class=\"t-fold\">{head[2]:g} 元/升 · 展开 ▾</span>"
+               f"<span class=\"t-unfold\">{head[2]:g} 元/升 · 收起 ▴</span></span>"
+               f"</summary><div class=\"oil\">{inner}</div></details>")
+        return out, "\n".join(copy)
     out = (f"<div class=\"oil\"><div class=\"row\"><span class=\"name\">今日最低油价</span>"
-           f"<span class=\"price\">{head[2]:g} 元/升</span></div>"
-           + "".join(body) + tip + "</div>")
+           f"<span class=\"price\">{head[2]:g} 元/升</span></div>{inner}</div>")
     return out, "\n".join(copy)
 
 
